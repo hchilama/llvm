@@ -20,6 +20,7 @@
 #include <cassert>
 #include <condition_variable>
 #include <optional>
+#include <utility>
 
 namespace sycl {
 inline namespace _V1 {
@@ -187,8 +188,15 @@ public:
   /// Returns raw interoperability event handle.
   ur_event_handle_t getHandle() const { return MEvent.load(); }
 
-  /// Set event handle for this event object.
-  void setHandle(const ur_event_handle_t &UREvent) { MEvent.store(UREvent); }
+  /// Set event handle for this event object. Wakes any thread waiting in
+  /// waitInternal that entered before a handle was available.
+  void setHandle(const ur_event_handle_t &UREvent) {
+    MEvent.store(UREvent);
+    if (UREvent != nullptr) {
+      std::lock_guard<std::mutex> lock(MMutex);
+      cv.notify_all();
+    }
+  }
 
   /// Returns context that is associated with this event.
   context_impl &getContextImpl();
@@ -259,6 +267,11 @@ public:
 
   /// Cleans dependencies of this event_impl.
   void cleanupDependencyEvents();
+
+  /// Whether this event is held by the SYCL runtime: its command has not been
+  /// submitted to the backend yet, or it is a host event that has not
+  /// completed. If any of its dependencies is held, so is this event.
+  bool isHeldInRuntime();
 
   /// Cleans dependencies of this event's dependencies.
   void cleanDepEventsThroughOneLevel();
@@ -370,6 +383,8 @@ public:
 
   void setProfilingEnabled(bool Value) { MIsProfilingEnabled = Value; }
 
+  void setLowPower(bool Value) { MLowPower = Value; }
+
   // Sets a command-buffer command when this event represents an enqueue to a
   // Command Buffer.
   void setCommandBufferCommand(ur_exp_command_buffer_command_handle_t Command) {
@@ -427,6 +442,7 @@ protected:
   Command *MCommand = nullptr;
   std::weak_ptr<queue_impl> MQueue;
   bool MIsProfilingEnabled = false;
+  bool MLowPower = false;
 
   std::weak_ptr<queue_impl> MWorkerQueue;
   std::weak_ptr<queue_impl> MSubmittedQueue;
@@ -456,10 +472,19 @@ protected:
   /// True only for events imported via ipc::event::open().
   bool MOpenedFromIpc = false;
 
+  /// Exported IPC handle data for a producer IPC event.
+  void *MIPCHandleData = nullptr;
+  size_t MIPCHandleDataSize = 0;
+
 public:
   bool isIPCEnabled() const noexcept { return MIPCEnabled; }
   bool isOpenedFromIpc() const noexcept { return MOpenedFromIpc; }
   void setIPCEnabled(bool Value) { MIPCEnabled = Value; }
+
+  /// Returns the exported IPC handle data for this producer IPC event,
+  /// obtaining it from the backend on the first call and caching it on the
+  /// event.
+  std::pair<void *, size_t> getOrCreateIPCHandle();
 
 protected:
   /// Indicates that the task associated with this event has been submitted by

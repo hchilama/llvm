@@ -67,6 +67,9 @@ struct AsanRuntimeData {
 
   uintptr_t LocalShadowOffset = 0;
   uintptr_t LocalShadowOffsetEnd = 0;
+  // Size of the local memory window shadowed for each work-group: the device's
+  // local memory size rounded up to a power of two.
+  uint32_t LocalWindowSize = 0;
 
   LocalArgsInfo *LocalArgs = nullptr; // Ordered by ArgIndex
   uint32_t NumLocalArgs = 0;
@@ -113,8 +116,9 @@ constexpr int8_t kUnknownMagic = (int8_t)0xff;
 
 constexpr int8_t kZeroMagic = 0;
 
-constexpr auto kSPIR_AsanDeviceGlobalMetadata = "__AsanDeviceGlobalMetadata";
-constexpr auto kSPIR_AsanSpirKernelMetadata = "__AsanKernelMetadata";
+constexpr auto kSPIR_AsanDeviceGlobalMetadataPrefix =
+    "__AsanDeviceGlobalMetadata_";
+constexpr auto kSPIR_AsanSpirKernelMetadataPrefix = "__AsanKernelMetadata_";
 
 #if !defined(__SPIR__) && !defined(__SPIRV__)
 } // namespace ur_sanitizer_layer

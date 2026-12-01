@@ -28,8 +28,11 @@
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Basic/Version.h"
+#include "clang/Lex/Preprocessor.h"
+#include "clang/Lex/PreprocessorOptions.h"
 #include "clang/Sema/Attr.h"
 #include "clang/Sema/Initialization.h"
+#include "clang/Sema/Lookup.h"
 #include "clang/Sema/ParsedAttr.h"
 #include "clang/Sema/Sema.h"
 #include "llvm/ADT/APSInt.h"
@@ -424,8 +427,23 @@ static bool isZeroSizedArray(SemaSYCL &S, QualType Ty) {
   return false;
 }
 
+static std::pair<const RecordDecl *, bool> needsDeepTypeCheck(SemaSYCL &S,
+                                                              QualType Ty) {
+  while (Ty->isAnyPointerType() || Ty->isArrayType() || Ty->isReferenceType()) {
+    // A zero-length array has no record to traverse, but the DFS below must
+    // still visit it to emit the required diagnostic.
+    if (isZeroSizedArray(S, Ty))
+      return {nullptr, true};
+    if (Ty->isArrayType())
+      Ty = QualType{Ty->getArrayElementTypeNoTypeQual(), 0};
+    else
+      Ty = Ty->getPointeeType();
+  }
+  return {Ty->getAsRecordDecl(), false};
+}
+
 static void checkSYCLType(SemaSYCL &S, QualType Ty, SourceRange Loc,
-                          llvm::DenseSet<QualType> Visited,
+                          llvm::DenseSet<QualType> &Visited,
                           SourceRange UsedAtLoc = SourceRange()) {
   // Not all variable types are supported inside SYCL kernels,
   // for example the quad type __float128 will cause errors in the
@@ -712,9 +730,11 @@ public:
                !isa<CXXPseudoDestructorExpr>(e->getCallee())) {
       bool MaybeConstantExpr = false;
       Expr *NonDirectCallee = e->getCallee();
-      if (!NonDirectCallee->isValueDependent())
-        MaybeConstantExpr =
-            NonDirectCallee->isCXX11ConstantExpr(SemaSYCLRef.getASTContext());
+      if (!NonDirectCallee->isValueDependent()) {
+        APValue Result;
+        MaybeConstantExpr = NonDirectCallee->isCXX11ConstantExpr(
+            SemaSYCLRef.getASTContext(), Result);
+      }
       if (!MaybeConstantExpr)
         SemaSYCLRef.Diag(e->getExprLoc(), diag::err_sycl_restrict)
             << SemaSYCL::KernelCallFunctionPointer;
@@ -845,7 +865,7 @@ static bool isSYCLPrivateMemoryVar(VarDecl *VD) {
   return SemaSYCL::isSyclType(VD->getType(), SYCLTypeAttr::private_memory);
 }
 
-static void addScopeAttrToLocalVars(FunctionDecl &F) {
+static void addScopeAttrToLocalVars(SemaSYCL &SemaSYCLRef, FunctionDecl &F) {
   for (Decl *D : F.decls()) {
     VarDecl *VD = dyn_cast<VarDecl>(D);
 
@@ -858,10 +878,19 @@ static void addScopeAttrToLocalVars(FunctionDecl &F) {
     // locals not declared in user code (lambda object parameter, byval
     // arguments) which will result in alloca w/o any attribute, so need WI
     // scope too.
-    SYCLScopeAttr::Level L = isSYCLPrivateMemoryVar(VD)
-                                 ? SYCLScopeAttr::Level::WorkItem
-                                 : SYCLScopeAttr::Level::WorkGroup;
-    VD->addAttr(SYCLScopeAttr::CreateImplicit(F.getASTContext(), L));
+    if (isSYCLPrivateMemoryVar(VD)) {
+      VD->addAttr(SYCLScopeAttr::CreateImplicit(
+          F.getASTContext(), SYCLScopeAttr::Level::WorkItem));
+    } else {
+      if (VD->needsDestruction(SemaSYCLRef.getASTContext()) ==
+          QualType::DK_cxx_destructor) {
+        SemaSYCLRef.Diag(VD->getLocation(),
+                         diag::warn_sycl_work_group_scope_dtor)
+            << 0 << VD << VD->getSourceRange();
+      }
+      VD->addAttr(SYCLScopeAttr::CreateImplicit(
+          F.getASTContext(), SYCLScopeAttr::Level::WorkGroup));
+    }
   }
 }
 
@@ -921,16 +950,26 @@ class SingleDeviceFunctionTracker {
     //    scope.
     if (CurrentDecl->getIdentifier() &&
         CurrentDecl->getIdentifier()->getName() == "parallel_for_work_item" &&
-        isDeclaredInSYCLNamespace(CurrentDecl) &&
-        !CurrentDecl->hasAttr<SYCLScopeAttr>()) {
-      CurrentDecl->addAttr(SYCLScopeAttr::CreateImplicit(
-          Parent.SemaSYCLRef.getASTContext(), SYCLScopeAttr::Level::WorkItem));
-      FunctionDecl *Caller = CallStack.back();
-      if (!Caller->hasAttr<SYCLScopeAttr>()) {
-        Caller->addAttr(
-            SYCLScopeAttr::CreateImplicit(Parent.SemaSYCLRef.getASTContext(),
-                                          SYCLScopeAttr::Level::WorkGroup));
-        addScopeAttrToLocalVars(*Caller);
+        isDeclaredInSYCLNamespace(CurrentDecl)) {
+      ASTContext &Ctx = Parent.SemaSYCLRef.getASTContext();
+      if (!CurrentDecl->hasAttr<SYCLScopeAttr>())
+        CurrentDecl->addAttr(
+            SYCLScopeAttr::CreateImplicit(Ctx, SYCLScopeAttr::Level::WorkItem));
+      // Every function between the parallel_for_work_group body and this call
+      // runs in work-group scope, so mark the call stack.
+      for (FunctionDecl *Caller : llvm::reverse(CallStack)) {
+        // Stop at the kernel body: it is marked by
+        // annotateHierarchicalParallelismAPICalls, and nothing above it is
+        // work-group scope.
+        if (Caller == KernelBody || Caller == SYCLKernel)
+          break;
+        // An already-marked function (e.g. leaf, from an earlier path) may have
+        // callers on this path that still need marking, so keep walking.
+        if (Caller->hasAttr<SYCLScopeAttr>())
+          continue;
+        Caller->addAttr(SYCLScopeAttr::CreateImplicit(
+            Ctx, SYCLScopeAttr::Level::WorkGroup));
+        addScopeAttrToLocalVars(Parent.SemaSYCLRef, *Caller);
       }
     }
 
@@ -3613,6 +3652,32 @@ class SyclKernelBodyCreator : public SyclKernelFieldHandler {
     // scope memory allocation.
     KernelObjClone->addAttr(SYCLScopeAttr::CreateImplicit(
         SemaSYCLRef.getASTContext(), SYCLScopeAttr::Level::WorkGroup));
+    if (!SemaSYCLRef.getDiagnostics().isIgnored(
+            diag::warn_sycl_work_group_scope_dtor,
+            KernelObjClone->getBeginLoc())) {
+      if (const CXXRecordDecl *RD =
+              KernelObjClone->getType()->getAsCXXRecordDecl();
+          RD && RD->isLambda()) {
+        for (const LambdaCapture &C : RD->captures()) {
+          if (C.capturesVariable() && C.getCaptureKind() == LCK_ByCopy &&
+              C.getCapturedVar()->getType().isDestructedType() ==
+                  QualType::DK_cxx_destructor) {
+            SemaSYCLRef.Diag(C.getCapturedVar()->getLocation(),
+                             diag::warn_sycl_work_group_scope_dtor)
+                << 1 << C.getCapturedVar()
+                << C.getCapturedVar()->getSourceRange();
+            // If this variable is implicitly captured it's worth pointing out
+            // where it is captured. Note: For explicit captures, the warning
+            // already indicates where the variable is captured, so we only add
+            // a note for implicit captures.
+            if (!C.isExplicit())
+              SemaSYCLRef.Diag(C.getLocation(),
+                               diag::note_var_explicitly_captured_here)
+                  << C.getCapturedVar() << /*explicitly*/ false;
+          }
+        }
+      }
+    }
 
     assert(CallOperator && "non callable object is passed as kernel obj");
     // Mark the function that it "works" in a work group scope:
@@ -3632,7 +3697,7 @@ class SyclKernelBodyCreator : public SyclKernelFieldHandler {
       MarkWIScope.TraverseDecl(CallOperator);
       // Now mark local variables declared in the PFWG lambda with work group
       // scope attribute
-      addScopeAttrToLocalVars(*CallOperator);
+      addScopeAttrToLocalVars(SemaSYCLRef, *CallOperator);
     }
   }
 
@@ -5596,7 +5661,15 @@ void SemaSYCL::constructFreeFunctionKernel(FunctionDecl *FD,
 
   SyclKernelArgsSizeChecker argsSizeChecker(*this, FD->getLocation(),
                                             false /*IsSIMDKernel*/);
-  SyclKernelDeclCreator kernel_decl(*this, FD->getLocation(), FD->isInlined(),
+  // A free function that is a template instantiation (or is declared inline)
+  // has vague linkage and may be emitted in multiple translation units. The
+  // generated kernel must have vague linkage too so the copies merge at device
+  // link time instead of colliding. Mark it implicitly inline in that case so
+  // it inherits the linkage of the free function it wraps.
+  GVALinkage GVAL = getASTContext().GetGVALinkageForFunction(FD);
+  bool IsInline =
+      FD->isInlined() || GVAL == GVA_DiscardableODR || GVAL == GVA_StrongODR;
+  SyclKernelDeclCreator kernel_decl(*this, FD->getLocation(), IsInline,
                                     false /*IsSIMDKernel */, FD);
 
   FreeFunctionKernelBodyCreator kernel_body(*this, kernel_decl, FD);
@@ -5917,6 +5990,142 @@ void SemaSYCL::processFreeFunctionDeclaration(const FunctionDecl *FD) {
     FreeFunctionDeclarations.insert(FD->getCanonicalDecl());
 }
 
+bool SemaSYCL::isInIntegrationHeader(const Decl *D) {
+  const SourceManager &SM = SemaRef.getSourceManager();
+  if (!IntegrationHeaderFile) {
+    StringRef Path =
+        SemaRef.getPreprocessor().getPreprocessorOpts().IncludeHeader;
+    IntegrationHeaderFile = Path.empty()
+                                ? std::nullopt
+                                : SM.getFileManager().getOptionalFileRef(Path);
+  }
+  return *IntegrationHeaderFile &&
+         SM.getFileEntryRefForID(SM.getFileID(
+             SM.getExpansionLoc(D->getLocation()))) == *IntegrationHeaderFile;
+}
+
+// Whether D is a declaration in the application's code that ordinary name
+// lookup can find, which excludes block-scope and friend declarations.
+bool SemaSYCL::isVisibleApplicationDecl(const Decl *D) {
+  return !isInIntegrationHeader(D) && !D->isLocalExternDecl() &&
+         D->getFriendObjectKind() == Decl::FOK_None;
+}
+
+// The declaration that name lookup found for the callee of CE, or null if the
+// callee is not named directly.
+static const NamedDecl *getFoundCallee(const CallExpr *CE) {
+  const Expr *Callee = CE->getCallee()->IgnoreParenImpCasts();
+  while (const auto *UO = dyn_cast<UnaryOperator>(Callee)) {
+    if (UO->getOpcode() != UO_Deref && UO->getOpcode() != UO_AddrOf)
+      break;
+    Callee = UO->getSubExpr()->IgnoreParenImpCasts();
+  }
+  const auto *DRE = dyn_cast<DeclRefExpr>(Callee);
+  return DRE ? DRE->getFoundDecl() : nullptr;
+}
+
+// The operand of __builtin_sycl_resolve_kernel_function is an ordinary call,
+// already resolved; the builtin evaluates to a pointer to its callee.
+ExprResult SemaSYCL::BuildSYCLResolveKernelFunctionCall(CallExpr *TheCall) {
+  if (TheCall->getNumArgs() != 1) {
+    Diag(TheCall->getBeginLoc(), diag::err_builtin_invalid_argument_count) << 1;
+    return ExprError();
+  }
+
+  Expr *KernelCall = TheCall->getArg(0);
+
+  // A call with type-dependent arguments is built without being checked and is
+  // checked when it is instantiated. A call that is only value-dependent has
+  // already selected its callee, so it is resolved here.
+  if (KernelCall->isTypeDependent()) {
+    TheCall->setType(getASTContext().DependentTy);
+    return TheCall;
+  }
+
+  // The failed call has already been diagnosed.
+  if (KernelCall->containsErrors())
+    return ExprError();
+
+  // Free function kernels are non-member functions called directly.
+  auto *CE = dyn_cast<CallExpr>(KernelCall->IgnoreParens());
+  FunctionDecl *ResolvedFn =
+      CE && !isa<CXXMemberCallExpr, CXXOperatorCallExpr>(CE)
+          ? CE->getDirectCallee()
+          : nullptr;
+  if (!ResolvedFn || isa<CXXMethodDecl>(ResolvedFn)) {
+    Diag(KernelCall->getBeginLoc(),
+         diag::err_sycl_resolve_kernel_function_not_a_call);
+    return ExprError();
+  }
+
+  // Selecting a deleted function was already diagnosed at the call.
+  if (ResolvedFn->isDeleted())
+    return ExprError();
+
+  // Checked only on the device side: on the host side the integration header
+  // forward declares the kernel without its properties.
+  SourceLocation Loc = CE->getCallee()->getBeginLoc();
+  if (getLangOpts().SYCLIsDevice && !isFreeFunction(ResolvedFn)) {
+    Diag(Loc, diag::err_sycl_resolve_kernel_function_not_free_function);
+    Diag(ResolvedFn->getLocation(), diag::note_declared_at);
+    return ExprError();
+  }
+
+  // On the host side the integration header forward declares every free
+  // function kernel ahead of the application's code, so the call may select a
+  // kernel that the device side cannot see here and the two sides would launch
+  // different kernels. That is the case if name lookup found the forward
+  // declaration, directly or through a using-declaration, unless the
+  // application declared the kernel before the integration header (e.g. in a
+  // header passed with -include; redeclarations are chained in parse order),
+  // or argument-dependent lookup, which the device side performs as well,
+  // finds an application declaration of the kernel.
+  if (getLangOpts().SYCLIsHost && !SemaRef.isSFINAEContext()) {
+    const NamedDecl *Found = getFoundCallee(CE);
+    if (!Found)
+      Found = ResolvedFn;
+    const Decl *Target = Found->getUnderlyingDecl();
+    if (isInIntegrationHeader(Target)) {
+      bool Visible = false;
+      for (const Decl *D = Target->getPreviousDecl(); D && !Visible;
+           D = D->getPreviousDecl())
+        Visible = isVisibleApplicationDecl(D);
+      // Argument-dependent lookup applies to a call through an unqualified,
+      // unparenthesized name.
+      const auto *Callee =
+          dyn_cast<DeclRefExpr>(CE->getCallee()->IgnoreImpCasts());
+      if (!Visible && Callee && !Callee->hasQualifier()) {
+        SmallVector<Expr *, 4> Args;
+        for (Expr *Arg : CE->arguments())
+          Args.push_back(Arg->IgnoreImpCasts());
+        ADLResult Functions;
+        SemaRef.ArgumentDependentLookup(ResolvedFn->getDeclName(),
+                                        CE->getExprLoc(), Args, Functions);
+        const Decl *Canonical = Target->getCanonicalDecl();
+        Visible = llvm::any_of(Functions, [&](const NamedDecl *D) {
+          return D->getCanonicalDecl() == Canonical &&
+                 isVisibleApplicationDecl(D);
+        });
+      }
+      if (!Visible) {
+        Diag(Loc, diag::err_sycl_resolve_kernel_function_declared_after)
+            << ResolvedFn << ResolvedFn->getType();
+        if (const auto *Shadow = dyn_cast<UsingShadowDecl>(Found))
+          Diag(Shadow->getIntroducer()->getLocation(), diag::note_using_decl)
+              << 0;
+      }
+    }
+  }
+
+  QualType FnPtrTy = getASTContext().getPointerType(ResolvedFn->getType());
+  ExprResult FnRef = SemaRef.BuildDeclRefExpr(ResolvedFn, ResolvedFn->getType(),
+                                              VK_LValue, Loc);
+  if (FnRef.isInvalid())
+    return ExprError();
+  return SemaRef.ImpCastExprToType(FnRef.get(), FnPtrTy,
+                                   CK_FunctionToPointerDecay);
+}
+
 void SemaSYCL::ProcessFreeFunction(FunctionDecl *FD) {
   if (isFreeFunction(FD)) {
     if (CheckFreeFunctionDiagnostics(SemaRef, FD))
@@ -5985,13 +6194,25 @@ SemaSYCL::DiagIfDeviceCode(SourceLocation Loc, unsigned DiagID,
 }
 
 void SemaSYCL::deepTypeCheckForDevice(SourceLocation UsedAt,
-                                      llvm::DenseSet<QualType> Visited,
                                       ValueDecl *DeclToCheck) {
   assert(getLangOpts().SYCLIsDevice &&
          "Should only be called during SYCL compilation");
+  const auto [RootRecord, HasZeroSizedArray] =
+      needsDeepTypeCheck(*this, DeclToCheck->getType());
+  if (!RootRecord && !HasZeroSizedArray)
+    return;
+  if (RootRecord && RootRecord->isCompleteDefinition() &&
+      DeepTypeCheckedRecords.contains(RootRecord))
+    return;
+
   // Emit notes only for the first discovered declaration of unsupported type
   // to avoid mess of notes. This flag is to track that error already happened.
   bool NeedToEmitNotes = true;
+  bool FoundError = false;
+  bool CanCacheResult = RootRecord && RootRecord->isCompleteDefinition();
+  llvm::SmallDenseSet<QualType, 8> Visited;
+  // Cache complete nested records after this whole traversal succeeds.
+  llvm::SmallDenseSet<CanonicalDeclPtr<const TagDecl>, 8> VisitedRecords;
 
   auto Check = [&](QualType TypeToCheck, const ValueDecl *D) {
     bool ErrorFound = false;
@@ -6034,6 +6255,10 @@ void SemaSYCL::deepTypeCheckForDevice(SourceLocation UsedAt,
 
     if (!Visited.insert(NextTy).second)
       continue;
+    // A dependent type can resolve differently when instantiated, so an
+    // error-free traversal cannot be reused for later instantiations.
+    if (NextTy->isDependentType())
+      CanCacheResult = false;
 
     auto EmitHistory = [&]() {
       // The first element is always nullptr.
@@ -6048,6 +6273,7 @@ void SemaSYCL::deepTypeCheckForDevice(SourceLocation UsedAt,
       if (NeedToEmitNotes)
         EmitHistory();
       NeedToEmitNotes = false;
+      FoundError = true;
     }
 
     // In case pointer/array/reference type is met get pointee type, then
@@ -6062,10 +6288,18 @@ void SemaSYCL::deepTypeCheckForDevice(SourceLocation UsedAt,
         if (NeedToEmitNotes)
           EmitHistory();
         NeedToEmitNotes = false;
+        FoundError = true;
       }
     }
 
     if (const auto *RecDecl = NextTy->getAsRecordDecl()) {
+      // An incomplete record can acquire unsupported fields when completed.
+      if (!RecDecl->isCompleteDefinition())
+        CanCacheResult = false;
+      else if (DeepTypeCheckedRecords.contains(RecDecl))
+        continue;
+      else
+        VisitedRecords.insert(RecDecl);
       if (auto *NextFD = dyn_cast<FieldDecl>(Next))
         History.push_back(NextFD);
       // When nullptr is discovered, this means we've gone back up a level, so
@@ -6074,6 +6308,9 @@ void SemaSYCL::deepTypeCheckForDevice(SourceLocation UsedAt,
       llvm::append_range(StackForRecursion, RecDecl->fields());
     }
   } while (!StackForRecursion.empty());
+
+  if (CanCacheResult && !FoundError)
+    DeepTypeCheckedRecords.insert_range(VisitedRecords);
 }
 
 void SemaSYCL::finalizeSYCLDelayedAnalysis(const FunctionDecl *Caller,
@@ -7824,15 +8061,13 @@ void SYCLIntegrationHeader::emit(raw_ostream &O) {
 bool SYCLIntegrationHeader::emit(StringRef IntHeaderName) {
   if (IntHeaderName.empty())
     return false;
-  int IntHeaderFD = 0;
-  std::error_code EC =
-      llvm::sys::fs::openFileForWrite(IntHeaderName, IntHeaderFD);
+  std::error_code EC;
+  llvm::raw_fd_ostream Out(IntHeaderName, EC);
   if (EC) {
     llvm::errs() << "Error: " << EC.message() << "\n";
     // compilation will fail on absent include file - don't need to fail here
     return false;
   }
-  llvm::raw_fd_ostream Out(IntHeaderFD, true /*close in destructor*/);
   emit(Out);
   return true;
 }
@@ -7927,15 +8162,13 @@ void SYCLIntegrationFooter::addVarDecl(const VarDecl *VD) {
 bool SYCLIntegrationFooter::emit(StringRef IntHeaderName) {
   if (IntHeaderName.empty())
     return false;
-  int IntHeaderFD = 0;
-  std::error_code EC =
-      llvm::sys::fs::openFileForWrite(IntHeaderName, IntHeaderFD);
+  std::error_code EC;
+  llvm::raw_fd_ostream Out(IntHeaderName, EC);
   if (EC) {
     llvm::errs() << "Error: " << EC.message() << "\n";
     // compilation will fail on absent include file - don't need to fail here
     return false;
   }
-  llvm::raw_fd_ostream Out(IntHeaderFD, true /*close in destructor*/);
   return emit(Out);
 }
 
@@ -8038,7 +8271,7 @@ bool SYCLIntegrationFooter::emit(raw_ostream &OS) {
   for (const VarDecl *VD : GlobalVars) {
     VD = VD->getCanonicalDecl();
 
-    // Skip if this isn't a SpecIdType, DeviceGlobal, or HostPipe.  This 
+    // Skip if this isn't a SpecIdType, DeviceGlobal, or HostPipe.  This
     // can happen if it was a deduced type.
     if (!SemaSYCL::isSyclType(VD->getType(), SYCLTypeAttr::specialization_id) &&
         !SemaSYCL::isSyclType(VD->getType(), SYCLTypeAttr::host_pipe) &&
@@ -8696,7 +8929,7 @@ class KernelParamsChecker : public ConstSubobjectVisitor<KernelParamsChecker> {
 
   void emitObjectAccessPathNotes() {
     for (auto Parent : llvm::reverse(ObjectAccessPath)) {
-      if (auto *FD = Parent.dyn_cast<const FieldDecl *>()) {
+      if (auto *FD = dyn_cast<const FieldDecl *>(Parent)) {
         const CXXRecordDecl *ParentRD = cast<CXXRecordDecl>(FD->getParent());
         if (ParentRD->isLambda()) {
           SemaSYCLRef.Diag(ParentRD->getLocation(), diag::note_within_capture)
@@ -8706,7 +8939,7 @@ class KernelParamsChecker : public ConstSubobjectVisitor<KernelParamsChecker> {
                            diag::note_within_field_of_type)
               << ParentRD;
         }
-      } else if (auto *BS = Parent.dyn_cast<const CXXBaseSpecifier *>()) {
+      } else if (auto *BS = dyn_cast<const CXXBaseSpecifier *>(Parent)) {
         CXXRecordDecl *RD = BS->getType()->getAsCXXRecordDecl();
         assert(RD);
         SemaSYCLRef.Diag(BS->getBeginLoc(), diag::note_within_base_of_type)

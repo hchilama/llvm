@@ -25,12 +25,14 @@
 #include <sycl/event.hpp>                           // for event
 #include <sycl/exception.hpp>                       // for make_erro...
 #include <sycl/exception_list.hpp>                  // for queue_impl
+#include <sycl/functional.hpp>                      // for plus, known_op...
 #include <sycl/group.hpp>                           // for workGroup...
 #include <sycl/group_algorithm.hpp>                 // for reduce_ov...
 #include <sycl/group_barrier.hpp>
 #include <sycl/handler.hpp>                         // for handler
 #include <sycl/id.hpp>                              // for getDeline...
 #include <sycl/kernel.hpp>                          // for auto_name
+#include <sycl/khr/properties.hpp>                  // for khr properties
 #include <sycl/known_identity.hpp>                  // for IsKnownId...
 #include <sycl/marray.hpp>                          // for marray
 #include <sycl/memory_enums.hpp>                    // for memory_order
@@ -2671,6 +2673,13 @@ void reduction_parallel_for(handler &CGH, nd_range<Dims> NDRange,
 }
 
 __SYCL_EXPORT uint32_t reduGetMaxNumConcurrentWorkGroups(handler &cgh);
+// Returns the maximum number of work-groups to be used by a reduction over a
+// range of NWorkItems work-items executed in work-groups of WGSize, where
+// ElemSize is the size of the biggest reduction element.
+__SYCL_EXPORT size_t reduGetMaxNumWorkGroupsForRange(handler &cgh,
+                                                     size_t NWorkItems,
+                                                     size_t WGSize,
+                                                     size_t ElemSize);
 
 template <typename KernelName, reduction::strategy Strategy, int Dims,
           typename PropertiesT, typename... RestT>
@@ -2697,13 +2706,6 @@ void reduction_parallel_for(handler &CGH, range<Dims> Range,
     }
   }();
 
-  uint32_t NumConcurrentWorkGroups =
-#ifdef __SYCL_REDUCTION_NUM_CONCURRENT_WORKGROUPS
-      __SYCL_REDUCTION_NUM_CONCURRENT_WORKGROUPS;
-#else
-      reduGetMaxNumConcurrentWorkGroups(CGH);
-#endif
-
   // TODO: currently the preferred work group size is determined for the given
   // queue/device, while it is safer to use queries to the kernel pre-compiled
   // for the device.
@@ -2714,32 +2716,44 @@ void reduction_parallel_for(handler &CGH, range<Dims> Range,
   size_t NWorkGroups = NWorkItems / WGSize;
   if (NWorkItems % WGSize)
     NWorkGroups++;
-  size_t MaxNWorkGroups = NumConcurrentWorkGroups;
+#ifdef __SYCL_REDUCTION_NUM_CONCURRENT_WORKGROUPS
+  size_t MaxNWorkGroups = __SYCL_REDUCTION_NUM_CONCURRENT_WORKGROUPS;
+#else
+  // The size of the biggest reduction element.
+  size_t ReduElemSize = 0;
+  std::apply(
+      [&](auto &...Reds) {
+        auto Update = [&](size_t Size) {
+          ReduElemSize = Size > ReduElemSize ? Size : ReduElemSize;
+        };
+        (Update(sizeof(
+             typename std::remove_reference_t<decltype(Reds)>::result_type)),
+         ...);
+      },
+      ReduTuple);
+  size_t MaxNWorkGroups =
+      reduGetMaxNumWorkGroupsForRange(CGH, NWorkItems, WGSize, ReduElemSize);
+#endif
   NWorkGroups = NWorkGroups < MaxNWorkGroups ? NWorkGroups : MaxNWorkGroups;
   size_t NDRItems = NWorkGroups * WGSize;
   nd_range<1> NDRange{range<1>{NDRItems}, range<1>{WGSize}};
 
   size_t PerGroup = Range.size() / NWorkGroups;
-  // Iterate through the index space by assigning contiguous chunks to each
-  // work-group, then iterating through each chunk using a stride equal to the
-  // work-group's local range, which gives much better performance than using
-  // stride equal to 1. For each of the index the given the original KernelFunc
-  // is called and the reduction value hold in \p Reducer is accumulated in
-  // those calls.
+  // Interleave small contiguous blocks between Intel GPU work-groups instead
+  // of giving each group one large chunk. This can improve memory bandwidth
+  // without increasing the number of partial reductions. Keep small ranges
+  // contiguous so every work-group still has work to do.
+  constexpr size_t ItemsPerWorkItem = 8;
+  size_t BlockSize = WGSize * ItemsPerWorkItem;
+  auto Dev = getDeviceFromHandler(CGH);
+  bool Interleave = Dev.is_gpu() &&
+                    Dev.get_info<info::device::vendor_id>() == 0x8086 &&
+                    PerGroup >= BlockSize;
+  size_t FullBlocks = NWorkItems / BlockSize;
   auto UpdatedKernelFunc = [=](auto NDId, auto &...Reducers) {
-    // Divide into contiguous chunks and assign each chunk to a Group
-    // Rely on precomputed division to avoid repeating expensive operations
-    // TODO: Some devices may prefer alternative remainder handling
     auto Group = NDId.get_group();
     size_t GroupId = Group.get_group_linear_id();
-    size_t NumGroups = Group.get_group_linear_range();
-    bool LastGroup = (GroupId == NumGroups - 1);
-    size_t GroupStart = GroupId * PerGroup;
-    size_t GroupEnd = LastGroup ? Range.size() : (GroupStart + PerGroup);
-
-    // Loop over the contiguous chunk
-    size_t Start = GroupStart + NDId.get_local_id(0);
-    size_t End = GroupEnd;
+    size_t NumGroups = NWorkGroups;
     size_t Stride = NDId.get_local_range(0);
     auto GetDelinearized = [&](size_t I) {
       auto Id = getDelinearizedId(Range, I);
@@ -2751,8 +2765,37 @@ void reduction_parallel_for(handler &CGH, range<Dims> Range,
         // reductions, so use with_offset==false.
         return reduction::getDelinearizedItem(Range, Id);
     };
-    for (size_t I = Start; I < End; I += Stride)
+    // Keep one call site for diagnostics on invalid kernel functors.
+    auto RunKernel = [&](size_t I) {
       KernelFunc(GetDelinearized(I), Reducers...);
+    };
+    if (Interleave) {
+      for (size_t Block = GroupId; Block < FullBlocks; Block += NumGroups) {
+        size_t Base = Block * BlockSize + NDId.get_local_id(0);
+        for (size_t J = 0; J < ItemsPerWorkItem; ++J)
+          RunKernel(Base + J * Stride);
+      }
+      if (FullBlocks % NumGroups == GroupId) {
+        size_t Base = FullBlocks * BlockSize;
+        size_t Count = NWorkItems - Base;
+        for (size_t Offset = NDId.get_local_id(0); Offset < Count;
+             Offset += Stride)
+          RunKernel(Base + Offset);
+      }
+    } else {
+      // Divide into contiguous chunks and assign each chunk to a Group
+      // Rely on precomputed division to avoid repeating expensive operations
+      // TODO: Some devices may prefer alternative remainder handling
+      bool LastGroup = (GroupId == NumGroups - 1);
+      size_t GroupStart = GroupId * PerGroup;
+      size_t GroupEnd = LastGroup ? Range.size() : (GroupStart + PerGroup);
+
+      // Loop over the contiguous chunk
+      size_t Start = GroupStart + NDId.get_local_id(0);
+      size_t End = GroupEnd;
+      for (size_t I = Start; I < End; I += Stride)
+        RunKernel(I);
+    }
   };
   if constexpr (NumArgs == 2) {
     using Reduction = std::tuple_element_t<0, decltype(ReduTuple)>;
@@ -2794,6 +2837,57 @@ void reduction_parallel_for(handler &CGH, range<Dims> Range,
   }
 }
 } // namespace detail
+
+#ifdef __DPCPP_ENABLE_UNFINISHED_KHR_EXTENSIONS
+namespace khr {
+namespace property {
+namespace tag {
+struct reduction; // tag type, never defined
+} // namespace tag
+
+namespace key {
+struct initialize_to_identity
+    : detail::runtime_property_key<initialize_to_identity> {};
+} // namespace key
+
+struct initialize_to_identity
+    : detail::runtime_property<initialize_to_identity,
+                               key::initialize_to_identity> {
+  constexpr initialize_to_identity() : value{true} {}
+  constexpr explicit initialize_to_identity(bool v) : value{v} {}
+  bool value;
+};
+} // namespace property
+
+template <>
+struct is_property_key_for<property::key::initialize_to_identity,
+                           property::tag::reduction> : std::true_type {};
+} // namespace khr
+
+namespace detail {
+template <typename PropertyOrList>
+inline property_list khrReductionToPropertyList(const PropertyOrList &Props) {
+  if constexpr (khr::is_property_v<PropertyOrList>) {
+    return khrReductionToPropertyList(khr::properties{Props});
+  } else {
+    PropertyListBuilder Builder;
+    if constexpr (PropertyOrList::template has_property<
+                      khr::property::key::initialize_to_identity>())
+      if (Props
+              .template get_property<
+                  khr::property::key::initialize_to_identity>()
+              .value)
+        Builder.template add<property::reduction::initialize_to_identity>();
+    return Builder.finalize();
+  }
+}
+
+template <typename PropertyOrList>
+inline constexpr bool KhrPropsForReduction =
+    khr::is_property_or_list_for_v<PropertyOrList,
+                                   khr::property::tag::reduction>;
+} // namespace detail
+#endif // __DPCPP_ENABLE_UNFINISHED_KHR_EXTENSIONS
 
 /// Constructs a reduction object using the given buffer \p Var, handler \p CGH,
 /// reduction operation \p Combiner, and optional reduction properties.
@@ -2881,5 +2975,48 @@ auto reduction(span<T, Extent> Span, const T &Identity,
   return detail::make_reduction<BinaryOperation, 1, Extent, true>(
       Span.data(), Identity, Combiner, InitializeToIdentity);
 }
+
+#ifdef __DPCPP_ENABLE_UNFINISHED_KHR_EXTENSIONS
+// sycl_khr_properties reduction overloads. Each mirrors the property_list
+// overload above, accepting a khr property or property list translated to an
+// old-style property_list.
+template <
+    typename T, typename BinaryOperation, typename PropertyOrList,
+    typename = std::enable_if_t<detail::KhrPropsForReduction<PropertyOrList>>>
+auto reduction(T *Var, BinaryOperation Combiner, PropertyOrList props) {
+  return reduction(Var, Combiner, detail::khrReductionToPropertyList(props));
+}
+
+template <
+    typename T, typename BinaryOperation, typename PropertyOrList,
+    typename = std::enable_if_t<detail::KhrPropsForReduction<PropertyOrList>>>
+auto reduction(T *Var, const T &Identity, BinaryOperation Combiner,
+               PropertyOrList props) {
+  return reduction(Var, Identity, Combiner,
+                   detail::khrReductionToPropertyList(props));
+}
+
+template <
+    typename T, size_t Extent, typename BinaryOperation,
+    typename = std::enable_if_t<Extent != dynamic_extent>,
+    typename PropertyOrList,
+    typename = std::enable_if_t<detail::KhrPropsForReduction<PropertyOrList>>>
+auto reduction(span<T, Extent> Span, BinaryOperation Combiner,
+               PropertyOrList props) {
+  return reduction(Span, Combiner, detail::khrReductionToPropertyList(props));
+}
+
+template <
+    typename T, size_t Extent, typename BinaryOperation,
+    typename = std::enable_if_t<Extent != dynamic_extent>,
+    typename PropertyOrList,
+    typename = std::enable_if_t<detail::KhrPropsForReduction<PropertyOrList>>>
+auto reduction(span<T, Extent> Span, const T &Identity,
+               BinaryOperation Combiner, PropertyOrList props) {
+  return reduction(Span, Identity, Combiner,
+                   detail::khrReductionToPropertyList(props));
+}
+#endif // __DPCPP_ENABLE_UNFINISHED_KHR_EXTENSIONS
+
 } // namespace _V1
 } // namespace sycl

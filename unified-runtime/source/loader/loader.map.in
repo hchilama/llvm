@@ -294,6 +294,7 @@
 		urPrintDeviceGetNativeHandleParams;
 		urPrintDeviceGetParams;
 		urPrintDeviceGetSelectedParams;
+		urPrintDeviceIgcaFeatureFlags;
 		urPrintDeviceInfo;
 		urPrintDeviceInitFlags;
 		urPrintDeviceLocalMemType;
@@ -358,6 +359,11 @@
 		urPrintEventStatus;
 		urPrintEventWaitParams;
 		urPrintExecutionInfo;
+		urPrintExpAddressRangeExport;
+		urPrintExpAddressRangeExportType;
+		urPrintExpAddressRangeExportTypeFlags;
+		urPrintExpAddressRangeHandleFlags;
+		urPrintExpAddressRangeHandleProperties;
 		urPrintExpAsyncUsmAllocFlags;
 		urPrintExpAsyncUsmAllocProperties;
 		urPrintExpCommandBufferCommandInfo;
@@ -374,6 +380,8 @@
 		urPrintExpEnqueueNativeCommandProperties;
 		urPrintExpEventDesc;
 		urPrintExpEventFlags;
+		urPrintExpEventSyncModeDesc;
+		urPrintExpEventSyncModeFlags;
 		urPrintExpExternalMemDesc;
 		urPrintExpExternalMemType;
 		urPrintExpExternalSemaphoreDesc;
@@ -385,11 +393,13 @@
 		urPrintExpImageCopyInputTypes;
 		urPrintExpImageCopyRegion;
 		urPrintExpImageMemType;
+		urPrintExpImageUserPitchDesc;
 		urPrintExpKernelArgMemObjTuple;
 		urPrintExpKernelArgProperties;
 		urPrintExpKernelArgType;
 		urPrintExpPeerInfo;
 		urPrintExpProgramFlags;
+		urPrintExpQueuePriorityProperties;
 		urPrintExpSamplerAddrModes;
 		urPrintExpSamplerCubemapFilterMode;
 		urPrintExpSamplerCubemapProperties;
@@ -468,6 +478,7 @@
 		urPrintLoaderTearDownParams;
 		urPrintLoggerLevel;
 		urPrintMapFlags;
+		urPrintMemAllocProperties;
 		urPrintMemBufferCreateParams;
 		urPrintMemBufferCreateWithNativeHandleParams;
 		urPrintMemBufferPartitionParams;
@@ -573,6 +584,7 @@
 		urPrintUsmDeviceDesc;
 		urPrintUsmDeviceMemFlags;
 		urPrintUsmFreeParams;
+		urPrintUsmGetHandleForAddressRangeExpParams;
 		urPrintUsmGetMemAllocInfoParams;
 		urPrintUsmHostAllocParams;
 		urPrintUsmHostAllocRegisterExpParams;
@@ -655,6 +667,7 @@
 		urUSMContextMemcpyExp;
 		urUSMDeviceAlloc;
 		urUSMFree;
+		urUSMGetHandleForAddressRangeExp;
 		urUSMGetMemAllocInfo;
 		urUSMHostAlloc;
 		urUSMHostAllocRegisterExp;

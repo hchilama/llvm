@@ -29,39 +29,61 @@ set(SYCL_JIT_RESOURCE_INSTALL_COMPONENTS
   clang-resource-headers
   libsycldevice)
 
-set(libclc_enabled FALSE)
-foreach(target IN LISTS LLVM_RUNTIME_TARGETS)
-  if("libclc" IN_LIST RUNTIMES_${target}_LLVM_ENABLE_RUNTIMES)
-    set(libclc_enabled TRUE)
-    break()
-  endif()
-endforeach()
+include(GetTargetsBuildingLLVMRuntime)
+get_targets_building_llvm_runtime(libclc libclc_targets)
+get_targets_building_llvm_runtime(compiler-rt compiler-rt_targets)
+get_targets_building_llvm_runtime(libc libc_targets)
 
-if (libclc_enabled)
+foreach(tgt IN LISTS libclc_targets)
   # If some targets required `libclc` then we should embed it for the
   # `sycl-jit`.
-  list(APPEND SYCL_JIT_RESOURCE_INSTALL_COMPONENTS libspirv-builtins)
-endif()
+  # We need a special component name to refer to libspirv, see the comment in sycl/CMakeLists.txt
+  # for an explanation on the format and the reason behind it.
+  list(APPEND SYCL_JIT_RESOURCE_INSTALL_COMPONENTS "runtimes-${tgt}::libspirv-builtins")
+endforeach()
+
+# We only enable compiler-rt builtin library and libc for spirv64 target.
+foreach(tgt IN LISTS libc_targets)
+  list(APPEND SYCL_JIT_RESOURCE_INSTALL_COMPONENTS "runtimes-${tgt}::libc")
+endforeach()
+
+foreach(tgt IN LISTS compiler-rt_targets)
+  list(APPEND SYCL_JIT_RESOURCE_INSTALL_COMPONENTS builtins-${tgt})
+endforeach()
 
 set(SYCL_JIT_RESOURCE_INSTALL_DIR ${CMAKE_CURRENT_BINARY_DIR}/rtc-resources-install)
 
 set(SYCL_JIT_PREPARE_RESOURCE_COMMANDS)
 
 function(sycl_jit_add_install_command component binary_dir)
-  list(APPEND SYCL_JIT_PREPARE_RESOURCE_COMMANDS
-    COMMAND ${CMAKE_COMMAND} --install ${binary_dir} --prefix ${SYCL_JIT_RESOURCE_INSTALL_DIR} --component "${component}"
-  )
+  set(stamp_dir "${ARGV2}")
+  if(stamp_dir AND CMAKE_GENERATOR MATCHES "Make")
+    # file name must match with the name used in llvm_ExternalProject_BuildCmd.
+    set(install_cmd ${CMAKE_COMMAND} "-DLOCK_FILE_PATH=${stamp_dir}/cmake.lock"
+                    "-DCOMMAND=${CMAKE_COMMAND}@--install@${binary_dir}@--prefix@${SYCL_JIT_RESOURCE_INSTALL_DIR}@--component@${component}"
+                    "-P" "${LLVM_CMAKE_DIR}/FileLock.cmake")
+  else()
+    set(install_cmd ${CMAKE_COMMAND} --install ${binary_dir} --prefix ${SYCL_JIT_RESOURCE_INSTALL_DIR} --component "${component}")
+  endif()
+  list(APPEND SYCL_JIT_PREPARE_RESOURCE_COMMANDS COMMAND ${install_cmd})
   set(SYCL_JIT_PREPARE_RESOURCE_COMMANDS "${SYCL_JIT_PREPARE_RESOURCE_COMMANDS}" PARENT_SCOPE)
 endfunction()
 
 foreach(component IN LISTS SYCL_JIT_RESOURCE_INSTALL_COMPONENTS)
-  if("${component}" STREQUAL "libspirv-builtins")
-    list(APPEND SYCL_JIT_RESOURCE_DEPS libclc)
-    foreach(tgt IN LISTS LLVM_RUNTIME_TARGETS)
-      if("libclc" IN_LIST RUNTIMES_${tgt}_LLVM_ENABLE_RUNTIMES)
-        sycl_jit_add_install_command("${component}" "${CMAKE_BINARY_DIR}/runtimes/runtimes-${tgt}-bins/libclc")
-      endif()
-    endforeach()
+  if("${component}" MATCHES "^runtimes-(.*)::(.*)")
+    set(tgt "${CMAKE_MATCH_1}")
+    set(component "${CMAKE_MATCH_2}")
+    list(APPEND SYCL_JIT_RESOURCE_DEPS runtimes-${tgt})
+    if("${component}" STREQUAL "libc")
+      sycl_jit_add_install_command("libc" "${CMAKE_BINARY_DIR}/runtimes/runtimes-${tgt}-bins/"
+                                   "${CMAKE_BINARY_DIR}/runtimes/runtimes-${tgt}-stamps")
+    else()
+      sycl_jit_add_install_command("${component}" "${CMAKE_BINARY_DIR}/runtimes/runtimes-${tgt}-bins/libclc"
+                                   "${CMAKE_BINARY_DIR}/runtimes/runtimes-${tgt}-stamps")
+    endif()
+  elseif("${component}" STREQUAL "builtins-spirv64-unknown-unknown")
+    list(APPEND SYCL_JIT_RESOURCE_DEPS builtins-spirv64-unknown-unknown)
+    sycl_jit_add_install_command("clang_rt.builtins-spirv64" "${CMAKE_BINARY_DIR}/runtimes/builtins-spirv64-unknown-unknown-bins/")
   else()
     list(APPEND SYCL_JIT_RESOURCE_DEPS ${component})
     sycl_jit_add_install_command("${component}" "${CMAKE_BINARY_DIR}")
@@ -74,26 +96,26 @@ list(FILTER SYCL_JIT_RESOURCE_DEPS EXCLUDE REGEX "^OpenCL-Headers$")
 # This is very hacky and I don't quite know what I'm doing, but it's necessary
 # to have `resource.cpp` re-generated/re-built when some SYCL header changes.
 #
-# Inspired by the way `sycl-headers` target is created.
-file(GLOB_RECURSE SYCL_JIT_RESOURCE_FILES CONFIGURE_DEPENDS "${SYCL_JIT_RESOURCE_INSTALL_DIR}/*" )
+# The manifest holds the installed files' hashes, rewritten only on change.
+set(SYCL_JIT_RESOURCE_FILES "${CMAKE_CURRENT_BINARY_DIR}/rtc-resources-manifest.txt")
 
 add_custom_target(rtc-prepare-resources
   DEPENDS ${SYCL_JIT_RESOURCE_DEPS}
+  COMMAND ${CMAKE_COMMAND} -E rm -rf ${SYCL_JIT_RESOURCE_INSTALL_DIR}
   ${SYCL_JIT_PREPARE_RESOURCE_COMMANDS}
+  COMMAND ${CMAKE_COMMAND} -DDIR=${SYCL_JIT_RESOURCE_INSTALL_DIR} -DMANIFEST=${SYCL_JIT_RESOURCE_FILES} -P ${CMAKE_CURRENT_SOURCE_DIR}/utils/resource-manifest.cmake
   BYPRODUCTS
   ${SYCL_JIT_RESOURCE_FILES}
 )
 
 add_custom_command(
-  OUTPUT ${SYCL_JIT_RESOURCE_CPP}
+  OUTPUT ${SYCL_JIT_RESOURCE_CPP} ${SYCL_JIT_RESOURCE_SHARD_CPPS}
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/utils/generate.py --toolchain-dir ${SYCL_JIT_RESOURCE_INSTALL_DIR} --output ${SYCL_JIT_RESOURCE_CPP} --prefix ${SYCL_JIT_VIRTUAL_TOOLCHAIN_ROOT} --shard-dir ${SYCL_JIT_RESOURCE_SHARD_DIR} --num-shards ${SYCL_JIT_RESOURCE_NUM_SHARDS}
   DEPENDS
   rtc-prepare-resources
   ${SYCL_JIT_RESOURCE_DEPS}
   ${SYCL_JIT_RESOURCE_FILES}
   ${CMAKE_CURRENT_SOURCE_DIR}/utils/generate.py
-  BYPRODUCTS
-  ${SYCL_JIT_RESOURCE_SHARD_CPPS}
 )
 
 # We use C23/C++26's `#embed` to implement this resource creation, and "current"
@@ -241,6 +263,26 @@ target_link_libraries(sycl-jit
   SYCLJITPasses
   ${CMAKE_THREAD_LIBS_INIT}
 )
+
+# In LLVM_LINK_LLVM_DYLIB builds sycl-jit links libLLVM.so rather than the LLVM
+# component libraries, so it does not inherit their INTERFACE properties:
+#  - LLVMSPIRVLib is not part of libLLVM.so, so the SPIRVLib component listed
+#    above resolves to the dylib (which lacks its symbols); link it explicitly.
+#  - rtc/ESIMD.cpp includes a vc-intrinsics header (GenXSPIRVWriterAdaptor.h),
+#    so add the LLVMGenXIntrinsics INTERFACE include directories explicitly,
+#    together with VC_INTR_LLVM_VERSION_MAJOR.
+# The first mirrors llvm-spirv; the second mirrors sycl-post-link.
+if (LLVM_LINK_LLVM_DYLIB)
+  target_link_libraries(sycl-jit PRIVATE LLVMSPIRVLib)
+  target_include_directories(sycl-jit PRIVATE
+    $<TARGET_PROPERTY:LLVMGenXIntrinsics,INTERFACE_INCLUDE_DIRECTORIES>)
+# vc-intrinsics' add_compile_definitions(VC_INTR_LLVM_VERSION_MAJOR=...) in
+# its top-level CMakeLists.txt is directory-scoped and does not propagate to
+# sycl-jit.
+# FIXME: Remove this once https://github.com/intel/vc-intrinsics is fixed.  
+  target_compile_definitions(sycl-jit PRIVATE
+    VC_INTR_LLVM_VERSION_MAJOR=${LLVM_VERSION_MAJOR})
+endif()
 
 add_dependencies(sycl-jit sycl-headers)
 

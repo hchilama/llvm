@@ -14,8 +14,11 @@ add_sycl_unittest(ProgramManagerTests OBJECT
   LibraryCompilation.cpp
   SYCLBINSelector.cpp
   SYCLBINAOTLink.cpp
+  FreeFunctionKernelInfo.cpp
+  UnregisteredKernel.cpp
 )
 endif()
 
 add_subdirectory(arg_mask)
 add_subdirectory(DynamicLinking)
+add_subdirectory(CompileTargetSelection)

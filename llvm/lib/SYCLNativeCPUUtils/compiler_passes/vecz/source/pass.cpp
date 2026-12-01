@@ -93,7 +93,8 @@ PreservedAnalyses RunVeczPass::run(Module &M, ModuleAnalysisManager &MAM) {
                          /*verifyEach*/ false,
                          DebugVeczPipeline
                              ? compiler::utils::DebugLogging::Normal
-                             : compiler::utils::DebugLogging::None);
+                             : compiler::utils::DebugLogging::None,
+                         FS);
   Mach.initializeStart();
   Mach.getMAM().registerPass([&device_info] {
     return compiler::utils::DeviceInfoAnalysis(device_info);

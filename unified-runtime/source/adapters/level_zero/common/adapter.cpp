@@ -104,9 +104,7 @@ ur_result_t checkDeviceIntelGPUIpVersionOrNewer(uint32_t ipVersion) {
       ZE2UR_CALL(zeDeviceGetProperties, (ZeDevices[D], &device_properties));
       if (device_properties.type == ZE_DEVICE_TYPE_GPU &&
           device_properties.vendorId == 0x8086) {
-        ze_device_ip_version_ext_t *ipVersionExt =
-            (ze_device_ip_version_ext_t *)device_properties.pNext;
-        if (ipVersionExt->ipVersion >= ipVersion) {
+        if (ipVersionExt.ipVersion >= ipVersion) {
           return UR_RESULT_SUCCESS;
         }
       }
@@ -228,6 +226,7 @@ ur_result_t initPlatforms(ur_adapter_handle_t_ *adapter, PlatformVec &platforms,
     ZeDevices.resize(ZeDeviceCount);
     ZE2UR_CALL(zeDeviceGet, (ZeDrivers[I], &ZeDeviceCount, ZeDevices.data()));
     auto platform = std::make_unique<ur_platform_handle_t_>(ZeDrivers[I]);
+    platform->Adapter = adapter;
     // Check if this driver has GPU Devices
     for (uint32_t D = 0; D < ZeDeviceCount; ++D) {
       ZE2UR_CALL(zeDeviceGetProperties, (ZeDevices[D], &device_properties));
@@ -502,15 +501,15 @@ ur_adapter_handle_t_::ur_adapter_handle_t_()
     auto LoaderVersionString = std::to_string(loader_version.major) + "." +
                                std::to_string(loader_version.minor) + "." +
                                std::to_string(loader_version.patch);
-    for (const auto &version : LoaderSkiplist.value()) {
+    for (const auto &SkiplistEntry : LoaderSkiplist.value()) {
       UR_LOG(DEBUG, "Checking loader version {} against skiplist entry {}",
-             LoaderVersionString, version);
-      if (version == LoaderVersionString) {
+             LoaderVersionString, SkiplistEntry);
+      if (SkiplistEntry == LoaderVersionString) {
         UR_LOG(WARN,
                "Skipping Level Zero adapter due to the loader version: {} "
                "matches a skiplist entry (set SYCL_UR_L0_LOADER_SKIPLIST to "
                "override)",
-               version);
+               SkiplistEntry);
         // Return 0 platforms
         return;
       }
@@ -612,7 +611,7 @@ ur_adapter_handle_t_::ur_adapter_handle_t_()
 
   ur_result_t err = initPlatforms(this, platforms, ZesResult);
   if (err == UR_RESULT_SUCCESS) {
-    UR_LOG(DEBUG, "Initialized {} platforms", platforms.size());
+    UR_LOG(INFO, "L0: found {} platforms", platforms.size());
     Platforms = std::move(platforms);
   } else {
     UR_LOG(ERR, "Failed to initialize Platforms");
@@ -645,8 +644,9 @@ ur_result_t urAdapterRelease(::ur_adapter_handle_t hAdapterOpque) {
     return UR_RESULT_ERROR_INVALID_NULL_HANDLE;
   auto hAdapter = common_cast(hAdapterOpque);
 
-  // NOTE: This does not require guarding with a mutex; the instant the ref
-  // count hits zero, both Get and Retain are UB.
+  // Serialize with urAdapterGet so it cannot retain and hand out the adapter
+  // while it is being torn down and deleted here.
+  std::lock_guard<std::mutex> Lock(GlobalAdapterMutex);
   if (hAdapter->RefCount.release()) {
     auto result = adapterStateTeardown();
 #ifdef UR_STATIC_LEVEL_ZERO

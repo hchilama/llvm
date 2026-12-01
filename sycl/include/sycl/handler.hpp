@@ -12,6 +12,7 @@
 #include <sycl/accessor.hpp>
 #include <sycl/detail/cl.h>
 #include <sycl/detail/code_location.hpp>
+#include <sycl/detail/defines.hpp> // for __SYCL_STANDALONE_DEBUG
 #include <sycl/detail/defines_elementary.hpp>
 #include <sycl/detail/export.hpp>
 #include <sycl/detail/get_device_kernel_info.hpp>
@@ -282,6 +283,8 @@ template <int Dims, typename LambdaArgType> struct TransformUserItemType {
 
 } // namespace detail
 
+// Keep the full definition in every -g TU: handlers are only constructed inside
+// libsycl, so constructor homing would otherwise leave gdb a forward decl.
 /// Command group handler class.
 ///
 /// Objects of the handler class collect information about command group, such
@@ -315,7 +318,7 @@ template <int Dims, typename LambdaArgType> struct TransformUserItemType {
 /// \sa kernel
 ///
 /// \ingroup sycl_api
-class __SYCL_EXPORT handler {
+class __SYCL_STANDALONE_DEBUG __SYCL_EXPORT handler {
   friend sycl::detail::ImplUtils;
 
 private:
@@ -364,10 +367,33 @@ private:
     setType(detail::CGType::Kernel);
   }
 
+  // Sets up this handler to launch a free function kernel that the caller has
+  // already resolved to its DeviceKernelInfo via getDeviceKernelInfo<Func>().
+  // Deliberately *not* templated on `Func`: threading the resolved (opaque)
+  // DeviceKernelInfo* instead of the kernel function pointer keeps the kernel's
+  // (potentially huge) mangled signature out of the host symbols on the launch
+  // path, which is the dominant host object size cost of free function kernels
+  // on MSVC. See CMPLRLLVM-77222.
+  //
+  // Kept header-inline (adds no new libsycl ABI symbol): we do not copy the
+  // kernel name into MKernelName here, so the (source-only) DeviceKernelInfo
+  // definition is not needed. finalize() reads the name directly from the
+  // DeviceKernelInfo pointer set below (KernelData::getKernelName()); the
+  // handler's MKernelName is only consulted when that pointer is absent, which
+  // is not the case on this path.
+  void setFreeFunctionKernelInfoRT(detail::DeviceKernelInfo *KI) {
+    setDeviceKernelInfoPtr(KI);
+    setType(detail::CGType::Kernel);
+  }
+
   void setDeviceKernelInfo(kernel &&Kernel);
 
   /// Extracts and prepares kernel arguments set via set_arg(s).
   void extractArgsAndReqs();
+
+  /// Extracts and prepares kernel arguments set via set_arg(s) for a free
+  /// function kernel launched by name (no interop kernel object involved).
+  void extractFreeFunctionArgsAndReqs();
 
   /// Saves the location of user's code passed in \p CodeLoc for future usage in
   /// finalize() method.
@@ -588,8 +614,9 @@ private:
   void setArgHelper(int ArgIndex,
                     sycl::ext::oneapi::experimental::raw_kernel_arg &&Arg) {
     auto StoredArg = storeRawArg(Arg);
-    addArg(detail::kernel_param_kind_t::kind_std_layout, StoredArg,
-           Arg.MArgSize, ArgIndex);
+    addArg(Arg.MIsPointer ? detail::kernel_param_kind_t::kind_pointer
+                          : detail::kernel_param_kind_t::kind_std_layout,
+           StoredArg, Arg.MArgSize, ArgIndex);
   }
 
   /// Registers a dynamic parameter with the handler for later association with
@@ -799,8 +826,7 @@ private:
     using NameT =
         typename detail::get_kernel_name_t<KernelName, KernelType>::name;
     constexpr auto Info = detail::CompileTimeKernelInfo<NameT>;
-    detail::KernelRegistrar<NameT,
-                            detail::KernelInfo<NameT>>::registerKernelName();
+
 #ifndef __SYCL_DEVICE_ONLY__
     throwIfActionIsCreated();
     throwOnKernelParameterMisuse(Info);
@@ -962,8 +988,6 @@ private:
         typename detail::get_kernel_name_t<KernelName, KernelType>::name;
     (void)Props;
     constexpr auto Info = detail::CompileTimeKernelInfo<NameT>;
-    detail::KernelRegistrar<NameT,
-                            detail::KernelInfo<NameT>>::registerKernelName();
     detail::KernelWrapper<WrapAsVal, NameT, KernelType, ElementType,
                           PropertiesT>::wrap(KernelFunc);
 
@@ -1005,7 +1029,8 @@ private:
   void setHandlerKernelBundle(kernel Kernel);
 
   template <typename SharedPtrT>
-  void setHandlerKernelBundle(SharedPtrT &&NewKernelBundleImpPtr);
+  __SYCL_DLL_LOCAL void
+  setHandlerKernelBundle(SharedPtrT &&NewKernelBundleImpPtr);
 
   void SetHostTask(std::function<void()> Func);
   void SetHostTaskFromExtEnqueueFunctions(std::function<void()> Func);
@@ -1070,6 +1095,8 @@ private:
   kernel_bundle<bundle_state::input> getKernelBundle() const;
 
 public:
+  handler() = delete;
+
   handler(const handler &) = delete;
   handler(handler &&) = delete;
   handler &operator=(const handler &) = delete;
@@ -1154,7 +1181,7 @@ public:
             std::is_pointer_v<remove_cv_ref_t<T>>) // USM
         || is_same_type<OpenCLMemT, T>::value      // Interop
         || is_same_type<stream, T>::value          // Stream
-        || sycl::is_device_copyable_v<remove_cv_ref_t<T>>;
+        || detail::is_deprecated_device_copyable_v<remove_cv_ref_t<T>>;
   };
 
   /// Sets argument for OpenCL interoperability kernels.
@@ -1415,6 +1442,33 @@ public:
     convertToRangeViewAndSetDescriptor(range<1>{1});
     setDeviceKernelInfo(std::move(Kernel));
     extractArgsAndReqs();
+  }
+
+  // Launches the free function kernel `Func` directly, without materializing a
+  // kernel object or building a kernel bundle in the enqueue functions header.
+  // The kernel is resolved by name through the cached getDeviceKernelInfo<Func>
+  // and enqueued via the fast (scheduler-bypass-capable) path in finalize().
+  // Kernel arguments must have been set beforehand via set_arg(s).
+  // `KI` is the free function kernel's DeviceKernelInfo, resolved by the caller
+  // via getDeviceKernelInfo<Func>(). Neither this method nor
+  // nd_launch_free_function is templated on `Func`, so the kernel's mangled
+  // signature is not re-spelled here (or in the submit closure that reaches
+  // them). See CMPLRLLVM-77222.
+  void single_task_free_function(detail::DeviceKernelInfo *KI) {
+    throwIfActionIsCreated();
+    convertToRangeViewAndSetDescriptor(range<1>{1});
+    setFreeFunctionKernelInfoRT(KI);
+    extractFreeFunctionArgsAndReqs();
+  }
+
+  template <int Dims, typename PropertiesT>
+  void nd_launch_free_function(detail::DeviceKernelInfo *KI,
+                               nd_range<Dims> NDRange, PropertiesT Props) {
+    throwIfActionIsCreated();
+    convertToRangeViewAndSetDescriptor(std::move(NDRange));
+    setKernelLaunchProperties(detail::extractKernelProperties(Props));
+    setFreeFunctionKernelInfoRT(KI);
+    extractFreeFunctionArgsAndReqs();
   }
 
   void parallel_for(range<1> NumWorkItems, kernel Kernel) {
@@ -1981,7 +2035,7 @@ public:
   template <typename T> void fill(void *Ptr, const T &Pattern, size_t Count) {
     throwIfActionIsCreated();
     setUserFacingNodeType(ext::oneapi::experimental::node_type::memfill);
-    static_assert(is_device_copyable<T>::value,
+    static_assert(detail::check_if_device_copyable_v<T>,
                   "Pattern must be device copyable");
     if (getDeviceBackend() == backend::ext_oneapi_level_zero) {
       parallel_for<__usmfill<T>>(range<1>(Count), [=](id<1> Index) {
@@ -2170,8 +2224,12 @@ public:
         ext::oneapi::experimental::device_image_scope_key>();
 
     if (!detail::isDeviceGlobalUsedInKernel(&Dest)) {
-      // If the corresponding device_global isn't used in any kernels, we fall
-      // back to doing the memory operation on host-only.
+      // A device_global with device_image_scope lives in a device image, so
+      // there is nothing to copy to if no kernel accesses it.
+      throwIfDeviceGlobalNotUsedInKernel<IsDeviceImageScoped>();
+
+      // A device_global without device_image_scope that isn't used in any
+      // kernels falls back to doing the memory operation on host-only.
       memcpyToHostOnlyDeviceGlobal(&Dest, Src, sizeof(T), IsDeviceImageScoped,
                                    NumBytes, DestOffset);
       return;
@@ -2207,8 +2265,12 @@ public:
         ext::oneapi::experimental::device_image_scope_key>();
 
     if (!detail::isDeviceGlobalUsedInKernel(&Src)) {
-      // If the corresponding device_global isn't used in any kernels, we fall
-      // back to doing the memory operation on host-only.
+      // A device_global with device_image_scope lives in a device image, so
+      // there is nothing to copy from if no kernel accesses it.
+      throwIfDeviceGlobalNotUsedInKernel<IsDeviceImageScoped>();
+
+      // A device_global without device_image_scope that isn't used in any
+      // kernels falls back to doing the memory operation on host-only.
       memcpyFromHostOnlyDeviceGlobal(Dest, &Src, IsDeviceImageScoped, NumBytes,
                                      SrcOffset);
       return;
@@ -2993,6 +3055,14 @@ private:
   queue getQueue();
 
   void incrementArgShift(int Shift);
+
+  template <bool IsDeviceImageScoped>
+  void throwIfDeviceGlobalNotUsedInKernel() const {
+    if constexpr (IsDeviceImageScoped)
+      throw sycl::exception(
+          make_error_code(errc::kernel_not_supported),
+          "No kernel accesses the device_global with device_image_scope.");
+  }
 
 protected:
   /// Registers event dependencies in this command group.

@@ -23,6 +23,20 @@ static bool isAccessCompatible(ur_mem_buffer_t::device_access_mode_t requested,
          actual == ur_mem_buffer_t::device_access_mode_t::read_write;
 }
 
+// Device requested via ur_mem_alloc_properties_t in the pNext chain.
+template <typename T>
+static ur_device_handle_t getRequestedAllocDevice(ur_context_handle_t hContext,
+                                                  const T *pChainHead) {
+  auto *props = find_stype_node<ur_mem_alloc_properties_t>(pChainHead);
+  if (!props)
+    return nullptr;
+
+  auto hDevice = common_cast(props->hDevice);
+  if (!hDevice || !hContext->isValidDevice(hDevice))
+    throw UR_RESULT_ERROR_INVALID_DEVICE;
+  return hDevice;
+}
+
 ur_mem_buffer_t::ur_mem_buffer_t(ur_context_handle_t hContext, size_t size,
                                  device_access_mode_t accessMode)
     : hContext(hContext), size(size), accessMode(accessMode) {}
@@ -269,7 +283,7 @@ ur_discrete_buffer_handle_t::migrateBufferTo(ur_device_handle_t hDevice,
 
 ur_discrete_buffer_handle_t::ur_discrete_buffer_handle_t(
     ur_context_handle_t hContext, void *hostPtr, size_t size,
-    device_access_mode_t accessMode)
+    device_access_mode_t accessMode, ur_device_handle_t hAllocDevice)
     : ur_mem_buffer_t(hContext, size, accessMode),
       deviceAllocations(hContext->getPlatform()->getNumDevices()),
       activeAllocationDevice(nullptr), mapToPtr(nullptr, nullptr),
@@ -289,8 +303,11 @@ ur_discrete_buffer_handle_t::ur_discrete_buffer_handle_t(
       mapToPtr = usm_unique_ptr_t(hostPtr, [](void *) {});
     }
 
-    auto initialDevice = hContext->getDevices()[0];
+    auto initialDevice =
+        hAllocDevice ? hAllocDevice : hContext->getDevices()[0];
     UR_CALL_THROWS(migrateBufferTo(initialDevice, hostPtr, size));
+  } else if (hAllocDevice) {
+    allocateOnDevice(hAllocDevice, size);
   }
 }
 
@@ -322,7 +339,8 @@ ur_discrete_buffer_handle_t::ur_discrete_buffer_handle_t(
 }
 
 ur_discrete_buffer_handle_t::~ur_discrete_buffer_handle_t() {
-  if (!activeAllocationDevice || !writeBackPtr)
+  if (!activeAllocationDevice || !activeAllocationDevice->Id.has_value() ||
+      !writeBackPtr)
     return;
 
   auto srcPtr = getActiveDeviceAlloc();
@@ -340,10 +358,54 @@ void *ur_discrete_buffer_handle_t::getActiveDeviceAlloc(size_t offset) {
          offset;
 }
 
+static void migrateMemory(ze_command_list_handle_t cmdList, void *src,
+                          void *dst, size_t size, wait_list_view &waitListView);
+
+void *ur_discrete_buffer_handle_t::asyncMigrateDeviceAllocThroughHost(
+    ur_device_handle_t hDevice, size_t offset, ze_command_list_handle_t cmdList,
+    wait_list_view &waitListView) {
+  for (auto it = stagingAllocations.begin(); it != stagingAllocations.end();) {
+    if (zeEventQueryStatus(it->event->getZeEvent()) == ZE_RESULT_SUCCESS)
+      it = stagingAllocations.erase(it);
+    else
+      ++it;
+  }
+
+  void *hostPtr{};
+
+  UR_CALL_THROWS(hContext->getDefaultUSMPool()->allocate(
+      hContext, nullptr, nullptr, UR_USM_TYPE_HOST, getSize(), &hostPtr));
+
+  usm_unique_ptr_t stagingAlloc = usm_unique_ptr_t(hostPtr, [this](void *p) {
+    auto ret = hContext->getDefaultUSMPool()->free(p);
+    if (ret != UR_RESULT_SUCCESS)
+      UR_LOG(ERR, "Failed to free mapped memory: {}", ret);
+  });
+
+  migrateMemory(cmdList, getActiveDeviceAlloc(0), hostPtr, getSize(),
+                waitListView);
+
+  auto const id = hDevice->Id.value();
+  auto const dstPtr = deviceAllocations[id].get()
+                          ? deviceAllocations[id].get()
+                          : allocateOnDevice(hDevice, getSize());
+
+  event_unique_ptr_t event{hContext->getNativeEventsPool().allocate(),
+                           [](ur_event_handle_t handle) { handle->release(); }};
+
+  ZE2UR_CALL_THROWS(
+      zeCommandListAppendMemoryCopy,
+      (cmdList, dstPtr, hostPtr, getSize(), event->getZeEvent(), 0, nullptr));
+
+  stagingAllocations.push_back({std::move(stagingAlloc), std::move(event)});
+  activeAllocationDevice = hDevice;
+  return getActiveDeviceAlloc(offset);
+}
+
 void *ur_discrete_buffer_handle_t::getDevicePtr(
     ur_device_handle_t hDevice, device_access_mode_t /*access*/, size_t offset,
-    size_t /*size*/, ze_command_list_handle_t /*cmdList*/,
-    wait_list_view & /*waitListView*/) {
+    size_t /*size*/, ze_command_list_handle_t cmdList,
+    wait_list_view &waitListView) {
   TRACK_SCOPE_LATENCY("ur_discrete_buffer_handle_t::getDevicePtr");
 
   if (!activeAllocationDevice) {
@@ -367,13 +429,13 @@ void *ur_discrete_buffer_handle_t::getDevicePtr(
   auto p2pAccessible = std::find(p2pDevices.begin(), p2pDevices.end(),
                                  activeAllocationDevice) != p2pDevices.end();
 
-  if (!p2pAccessible) {
-    // TODO: migrate buffer through the host
-    UR_LOG(WARN,
-           "p2p is not accessible: requesting device ptr:{} cannot access "
-           "allocation on device ptr:{}",
-           (void *)hDevice, (void *)activeAllocationDevice);
-    throw UR_RESULT_ERROR_UNSUPPORTED_FEATURE;
+  if (!p2pAccessible || restrictUsmResidencyToP2P()) {
+    UR_LOG(DEBUG,
+           "p2p is not accessible: migrating buffer through host: "
+           "from src device: {} to dst device: {}",
+           (void *)activeAllocationDevice, (void *)hDevice);
+    return asyncMigrateDeviceAllocThroughHost(hDevice, offset, cmdList,
+                                              waitListView);
   }
 
   // TODO: see if it's better to migrate the memory to the specified device
@@ -518,18 +580,18 @@ ur_mem_sub_buffer_t::~ur_mem_sub_buffer_t() {
 
 void *ur_mem_sub_buffer_t::getDevicePtr(ur_device_handle_t hDevice,
                                         device_access_mode_t access,
-                                        size_t offset, size_t size,
+                                        size_t relOffset, size_t size,
                                         ze_command_list_handle_t cmdList,
                                         wait_list_view &waitListView) {
-  return hParent->getBuffer()->getDevicePtr(
-      hDevice, access, offset + this->offset, size, cmdList, waitListView);
+  return hParent->getBuffer()->getDevicePtr(hDevice, access, relOffset + offset,
+                                            size, cmdList, waitListView);
 }
 
-void *ur_mem_sub_buffer_t::mapHostPtr(ur_map_flags_t flags, size_t offset,
+void *ur_mem_sub_buffer_t::mapHostPtr(ur_map_flags_t flags, size_t relOffset,
                                       size_t size,
                                       ze_command_list_handle_t cmdList,
                                       wait_list_view &waitListView) {
-  return hParent->getBuffer()->mapHostPtr(flags, offset + this->offset, size,
+  return hParent->getBuffer()->mapHostPtr(flags, relOffset + offset, size,
                                           cmdList, waitListView);
 }
 
@@ -550,11 +612,12 @@ ur_mem_image_t::ur_mem_image_t(ur_context_handle_t hContext,
     : hContext(hContext) {
   UR_CALL_THROWS(ur2zeImageDesc(pImageFormat, pImageDesc, zeImageDesc));
 
-  // Currently we have the "0" device in context with mutliple root devices to
-  // own the image.
+  // Without an explicit request, the "0" device in the context owns the image.
   // TODO: Implement explicit copying for acessing the image from other devices
   // in the context.
-  ur_device_handle_t hDevice = hContext->getDevices()[0];
+  hDevice = getRequestedAllocDevice(hContext, pImageDesc);
+  if (!hDevice)
+    hDevice = hContext->getDevices()[0];
   ZE2UR_CALL_THROWS(zeImageCreate, (hContext->getZeHandle(), hDevice->ZeDevice,
                                     &zeImageDesc, zeImage.ptr()));
 
@@ -657,7 +720,8 @@ ur_result_t urMemBufferCreate(::ur_context_handle_t hContextOpque,
         hContext, hostPtr, size, accessMode);
   } else {
     *phBuffer = ur_mem_handle_t_::create<ur_discrete_buffer_handle_t>(
-        hContext, hostPtr, size, accessMode);
+        hContext, hostPtr, size, accessMode,
+        getRequestedAllocDevice(hContext, pProperties));
   }
 
   return UR_RESULT_SUCCESS;

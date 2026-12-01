@@ -46,7 +46,19 @@ checkUnresolvedSymbols(ze_module_handle_t ZeModule,
   // As a side effect, this will return the error
   // ZE_RESULT_ERROR_MODULE_LINK_FAILURE if there are any unresolved symbols.
   if (ZeModuleProps.flags & ZE_MODULE_PROPERTY_FLAG_IMPORTS) {
-    return ZE_CALL_NOCHECK(zeModuleDynamicLink, (1, &ZeModule, ZeBuildLog));
+    // zeModuleDynamicLink writes a fresh handle into its log argument, so
+    // passing ZeBuildLog directly would drop the handle zeModuleCreate already
+    // produced and leak that driver object. Keep the link log, because it is
+    // the one carrying the unresolved symbol diagnostics that
+    // urProgramGetBuildInfo reports, and destroy the create log here.
+    ze_module_build_log_handle_t ZeLinkLog{};
+    ZeResult = ZE_CALL_NOCHECK(zeModuleDynamicLink, (1, &ZeModule, &ZeLinkLog));
+    if (ZeLinkLog) {
+      if (*ZeBuildLog)
+        ZE_CALL_NOCHECK(zeModuleBuildLogDestroy, (*ZeBuildLog));
+      *ZeBuildLog = ZeLinkLog;
+    }
+    return ZeResult;
   }
   return ZE_RESULT_SUCCESS;
 }
@@ -388,12 +400,12 @@ ur_result_t urProgramLinkExp(
   // We do not support any link flags at this time because the Level Zero API
   // does not have any way to pass flags that are specific to linking.
   if (pOptions && *pOptions != '\0') {
-    std::string ErrorMessage(
+    std::string LinkErrorMessage(
         "Level Zero does not support kernel link flags: \"");
-    ErrorMessage.append(pOptions);
-    ErrorMessage.push_back('\"');
+    LinkErrorMessage.append(pOptions);
+    LinkErrorMessage.push_back('\"');
     ur_program_handle_t_ *UrProgram = new ur_program_handle_t_(
-        ur_program_handle_t_::Invalid, hContextOpque, ErrorMessage);
+        ur_program_handle_t_::Invalid, hContextOpque, LinkErrorMessage);
     *phProgram = common_cast(UrProgram);
     return UR_RESULT_ERROR_PROGRAM_LINK_FAILURE;
   }

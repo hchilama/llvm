@@ -56,6 +56,9 @@ struct MsanRuntimeData {
 
   uintptr_t LocalShadowOffset = 0;
   uintptr_t LocalShadowOffsetEnd = 0;
+  // Size of the local memory window shadowed for each work-group: the device's
+  // local memory size rounded up to a power of two.
+  uint32_t LocalWindowSize = 0;
 
   uintptr_t *PrivateBase = nullptr;
   uintptr_t PrivateShadowOffset = 0;
@@ -80,8 +83,9 @@ constexpr std::size_t MSAN_PRIVATE_SIZE = 0xffffffULL + 1;
 constexpr uint8_t kMemInitializedMagic = 0;
 constexpr uint8_t kMemUninitializedMagic = 0xff;
 
-constexpr auto kSPIR_MsanDeviceGlobalMetadata = "__MsanDeviceGlobalMetadata";
-constexpr auto kSPIR_MsanSpirKernelMetadata = "__MsanKernelMetadata";
+constexpr auto kSPIR_MsanDeviceGlobalMetadataPrefix =
+    "__MsanDeviceGlobalMetadata_";
+constexpr auto kSPIR_MsanSpirKernelMetadataPrefix = "__MsanKernelMetadata_";
 
 #if !defined(__SPIR__) && !defined(__SPIRV__)
 } // namespace ur_sanitizer_layer

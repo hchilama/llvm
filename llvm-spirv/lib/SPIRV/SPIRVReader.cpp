@@ -57,6 +57,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/BinaryFormat/Dwarf.h"
@@ -75,6 +76,7 @@
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/PassManagerImpl.h"
 #include "llvm/IR/PassInstrumentation.h"
+#include "llvm/IR/ProfDataUtils.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/TypedPointerType.h"
 #include "llvm/Support/Casting.h"
@@ -83,16 +85,23 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/SaveAndRestore.h"
 
+#ifdef LLVM_SPIRV_HAVE_SPIRV_TOOLS
+#include "spirv-tools/libspirv.hpp"
+#endif
+
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #define DEBUG_TYPE "spirv"
 
@@ -388,6 +397,24 @@ Type *SPIRVToLLVM::transType(SPIRVType *T, bool UseTPT) {
     return mapType(T,
                    FixedVectorType::get(transType(T->getVectorComponentType()),
                                         T->getVectorComponentCount()));
+  case OpTypeVectorIdEXT: {
+    // The component size might be a specialization constant, that needs to be
+    // specialized and evaluated before the FixedVectorType can be constructed
+    auto *VT = static_cast<const SPIRVTypeVectorIdEXT *>(T);
+    auto *CountValue = dyn_cast<ConstantInt>(
+        transValue(VT->getComponentCount(), nullptr, nullptr));
+    if (!BM->getErrorLog().checkError(
+            CountValue, SPIRVEC_InvalidInstruction,
+            "TypeVectorIdEXT: component count must evaluate to a constant "
+            "integer\n"))
+      return nullptr;
+    if (!BM->getErrorLog().checkError(
+            !CountValue->isZero(), SPIRVEC_InvalidInstruction,
+            "TypeVectorIdEXT: component count must be greater than zero\n"))
+      return nullptr;
+    return mapType(T, FixedVectorType::get(transType(VT->getComponentType()),
+                                           CountValue->getZExtValue()));
+  }
   case OpTypeMatrix:
     return mapType(T, ArrayType::get(transType(T->getMatrixColumnType()),
                                      T->getMatrixColumnCount()));
@@ -567,6 +594,9 @@ std::string SPIRVToLLVM::transTypeToOCLTypeName(SPIRVType *T, bool IsSigned) {
   case OpTypeVector:
     return transTypeToOCLTypeName(T->getVectorComponentType()) +
            T->getVectorComponentCount();
+  case OpTypeVectorIdEXT:
+    return transTypeToOCLTypeName(T->getVectorComponentType()) +
+           cast<FixedVectorType>(transType(T))->getNumElements();
   case OpTypeMatrix:
     return transTypeToOCLTypeName(T->getMatrixColumnType()) +
            T->getMatrixColumnCount();
@@ -1044,7 +1074,9 @@ Value *SPIRVToLLVM::transConvertInst(SPIRVValue *BV, Function *F,
 
   auto IsFP4OrFP8Encoding = [](FPEncodingWrap Encoding) -> bool {
     return Encoding == FPEncodingWrap::E4M3 ||
-           Encoding == FPEncodingWrap::E5M2 || Encoding == FPEncodingWrap::E2M1;
+           Encoding == FPEncodingWrap::E5M2 ||
+           Encoding == FPEncodingWrap::E2M1 ||
+           Encoding == FPEncodingWrap::E2M1INTEL;
   };
 
   switch (static_cast<unsigned>(BC->getOpCode())) {
@@ -1068,8 +1100,10 @@ Value *SPIRVToLLVM::transConvertInst(SPIRVValue *BV, Function *F,
   case OpUConvert:
     CO = IsExt ? Instruction::ZExt : Instruction::Trunc;
     break;
+  case internal::OpClampConvertFToFINTEL:
   case internal::OpClampConvertFToSINTEL:
   case internal::OpStochasticRoundFToFINTEL:
+  case internal::OpClampStochasticRoundFToFINTEL:
   case internal::OpClampStochasticRoundFToSINTEL:
   case OpConvertSToF:
   case OpConvertFToS:
@@ -1077,6 +1111,12 @@ Value *SPIRVToLLVM::transConvertInst(SPIRVValue *BV, Function *F,
   case OpConvertFToU:
   case OpFConvert: {
     const auto OC = BC->getOpCode();
+    // These 2 old opcodes should follow exactly the same translation
+    // path as OpFConvert/OpStochasticRoundFToFINTEL with
+    // SaturatedToLargestFloat8NormalConversionEXT
+    const bool IsOldConvertFToFOp =
+        OC == internal::OpClampConvertFToFINTEL ||
+        OC == internal::OpClampStochasticRoundFToFINTEL;
     {
       auto SPVOps = BC->getOperands();
       auto *SPVSrcTy = SPVOps[0]->getType();
@@ -1084,7 +1124,7 @@ Value *SPIRVToLLVM::transConvertInst(SPIRVValue *BV, Function *F,
 
       auto GetEncodingAndUpdateType =
           [GetFPEncoding](SPIRVType *&SPVTy) -> FPEncodingWrap {
-        if (SPVTy->isTypeVector()) {
+        if (SPVTy->isTypeVector() || SPVTy->isTypeVectorIdEXT()) {
           SPVTy = SPVTy->getVectorComponentType();
         } else if (SPVTy->isTypeCooperativeMatrixKHR()) {
           auto *MT = static_cast<SPIRVTypeCooperativeMatrixKHR *>(SPVTy);
@@ -1095,9 +1135,17 @@ Value *SPIRVToLLVM::transConvertInst(SPIRVValue *BV, Function *F,
 
       FPEncodingWrap SrcEnc = GetEncodingAndUpdateType(SPVSrcTy);
       FPEncodingWrap DstEnc = GetEncodingAndUpdateType(SPVDstTy);
-      bool IsSaturatedFP8 = BC->hasDecorate(
+      const bool HasSaturatedFP8Decor = BC->hasDecorate(
           DecorationSaturatedToLargestFloat8NormalConversionEXT);
-      if (IsSaturatedFP8) {
+      bool IsSaturatedFP8 = false;
+      if (IsOldConvertFToFOp) {
+        BM->getErrorLog().checkError(
+            !HasSaturatedFP8Decor, SPIRVEC_InvalidInstruction,
+            "SaturatedToLargestFloat8NormalConversionEXT is not valid on "
+            "OpClampConvertFToFINTEL or OpClampStochasticRoundFToFINTEL.\n");
+        IsSaturatedFP8 =
+            DstEnc == FPEncodingWrap::E4M3 || DstEnc == FPEncodingWrap::E5M2;
+      } else if (HasSaturatedFP8Decor) {
         BM->getErrorLog().checkError(
             (OC == OpFConvert || OC == OpConvertSToF || OC == OpConvertUToF ||
              OC == internal::OpStochasticRoundFToFINTEL) &&
@@ -1108,10 +1156,23 @@ Value *SPIRVToLLVM::transConvertInst(SPIRVValue *BV, Function *F,
             "valid on OpFConvert/OpConvertSToF/OpConvertUToF/"
             "OpStochasticRoundFToFINTEL whose Result Type uses Float8E4M3EXT "
             "or Float8E5M2EXT encoding.\n");
+        IsSaturatedFP8 = true;
       }
       if (IsFP4OrFP8Encoding(SrcEnc) || IsFP4OrFP8Encoding(DstEnc) ||
           SPVSrcTy->isTypeInt(4) || SPVDstTy->isTypeInt(4)) {
-        FPConversionDesc FPDesc = {SrcEnc, DstEnc, OC,
+        // The old opcodes share the encoding map with their surviving
+        // equivalents: OpClampConvertFToFINTEL with OpFConvert and
+        // OpClampStochasticRoundFToFINTEL with OpStochasticRoundFToFINTEL.
+        SPIRVWord LookupOC = OC;
+        if (OC == internal::OpClampConvertFToFINTEL)
+          LookupOC = OpFConvert;
+        else if (OC == internal::OpClampStochasticRoundFToFINTEL)
+          LookupOC = internal::OpStochasticRoundFToFINTEL;
+        FPEncodingWrap LookupDstEnc = DstEnc;
+        if (LookupOC == internal::OpStochasticRoundFToFINTEL &&
+            DstEnc == FPEncodingWrap::E2M1INTEL)
+          LookupDstEnc = FPEncodingWrap::E2M1;
+        FPConversionDesc FPDesc = {SrcEnc, LookupDstEnc, LookupOC,
                                    /*Saturate=*/IsSaturatedFP8};
         auto Conv = SPIRV::FPConvertToEncodingMap::rmap(FPDesc);
         std::vector<Value *> Ops = {Src};
@@ -1123,6 +1184,7 @@ Value *SPIRVToLLVM::transConvertInst(SPIRVValue *BV, Function *F,
         std::string MangledName;
         // Translate additional Ops for stochastic conversions.
         if (OC == internal::OpStochasticRoundFToFINTEL ||
+            OC == internal::OpClampStochasticRoundFToFINTEL ||
             OC == internal::OpClampStochasticRoundFToSINTEL) {
           // Seed.
           Ops.emplace_back(transValue(SPVOps[1], F, BB, true));
@@ -1156,11 +1218,12 @@ Value *SPIRVToLLVM::transConvertInst(SPIRVValue *BV, Function *F,
         return CI;
       }
     }
-    // OpStochasticRoundFToFINTEL has no native LLVM cast equivalent.
-    // For fp4/fp8/int4 types, it is handled via the __builtin_spirv path above.
-    // For the remaining types it is emitted as an
-    // __spirv_StochasticRoundFToFINTEL_R<type> builtin call.
-    if (OC == internal::OpStochasticRoundFToFINTEL)
+    // OpStochasticRoundFToFINTEL and the old OpClampConvertFToFINTEL /
+    // OpClampStochasticRoundFToFINTEL opcodes have no native LLVM cast
+    // equivalent. For fp4/fp8/int4 types, they are handled via the
+    // __builtin_spirv path above. For the remaining types they are emitted as
+    // an __spirv_<OpName>_R<type> builtin call.
+    if (OC == internal::OpStochasticRoundFToFINTEL || IsOldConvertFToFOp)
       return mapValue(BV, transSPIRVBuiltinFromInst(
                               static_cast<SPIRVInstruction *>(BV), BB));
 
@@ -1489,14 +1552,17 @@ void SPIRVToLLVM::addMemAliasMetadata(Instruction *I, SPIRVId AliasListId,
 }
 
 void SPIRVToLLVM::transFunctionPointerCallArgumentAttributes(
-    SPIRVValue *BV, CallInst *CI, SPIRVTypeFunction *CalledFnTy) {
+    SPIRVValue *BV, CallInst *CI, SPIRVFunctionPointerCallINTEL *Call) {
   std::vector<SPIRVDecorate const *> ArgumentAttributes =
       BV->getDecorations(internal::DecorationArgumentAttributeINTEL);
 
+  std::vector<SPIRVValue *> ArgValues = Call->getArgumentValues();
   for (const auto *Dec : ArgumentAttributes) {
     std::vector<SPIRVWord> Literals = Dec->getVecLiteral();
     SPIRVWord ArgNo = Literals[0];
     SPIRVWord SpirvAttr = Literals[1];
+    if (ArgNo >= ArgValues.size())
+      continue; // Ignore a malformed ArgumentAttributeINTEL decoration.
     // There is no value to rmap SPIR-V FunctionParameterAttributeNoCapture, as
     // LLVM does not have Attribute::NoCapture anymore. Adding special handling
     // for this case.
@@ -1507,12 +1573,22 @@ void SPIRVToLLVM::transFunctionPointerCallArgumentAttributes(
     }
     Attribute::AttrKind LlvmAttrKind = SPIRSPIRVFuncParamAttrMap::rmap(
         static_cast<SPIRVFuncParamAttrKind>(SpirvAttr));
-    auto LlvmAttr =
-        Attribute::isTypeAttrKind(LlvmAttrKind)
-            ? Attribute::get(CI->getContext(), LlvmAttrKind,
-                             transType(CalledFnTy->getParameterType(ArgNo)
-                                           ->getPointerElementType()))
-            : Attribute::get(CI->getContext(), LlvmAttrKind);
+    SPIRVValue *Arg = ArgValues[ArgNo];
+    Attribute LlvmAttr;
+    if (Attribute::isTypeAttrKind(LlvmAttrKind)) {
+      // assume all byval/sret args are always emitted as typed pointers
+      if (!BM->getErrorLog().checkError(
+              !Arg->getType()->isTypeUntypedPointerKHR(), SPIRVEC_InvalidModule,
+              "FunctionPointerCallINTEL: type-attributed function arguments in "
+              "an indirect call should always be a typed "
+              "pointer argument for now"))
+        return;
+      LlvmAttr =
+          Attribute::get(CI->getContext(), LlvmAttrKind,
+                         transType(Arg->getType()->getPointerElementType()));
+    } else {
+      LlvmAttr = Attribute::get(CI->getContext(), LlvmAttrKind);
+    }
     CI->addParamAttr(ArgNo, LlvmAttr);
   }
 }
@@ -1641,6 +1717,7 @@ Value *SPIRVToLLVM::transValueWithoutDecoration(SPIRVValue *BV, Function *F,
     }
     switch (BV->getType()->getOpCode()) {
     case OpTypeVector:
+    case OpTypeVectorIdEXT:
       return mapValue(BV, ConstantVector::get(CV));
     case OpTypeMatrix:
     case OpTypeArray: {
@@ -1955,6 +2032,9 @@ Value *SPIRVToLLVM::transValueWithoutDecoration(SPIRVValue *BV, Function *F,
         transValue(BR->getCondition(), F, BB),
         cast<BasicBlock>(transValue(BR->getTrueLabel(), F, BB)),
         cast<BasicBlock>(transValue(BR->getFalseLabel(), F, BB)), BB);
+    const std::vector<SPIRVWord> &Weights = BR->getBranchWeights();
+    if (Weights.size() == 2)
+      setBranchWeights(*BC, {Weights[0], Weights[1]}, /*IsExpected=*/false);
     // Loop metadata will be translated in the end of function translation.
     return mapValue(BV, BC);
   }
@@ -2450,7 +2530,11 @@ Value *SPIRVToLLVM::transValueWithoutDecoration(SPIRVValue *BV, Function *F,
       return mapValue(BV, transSPIRVBuiltinFromInst(AC, BB));
     }
     Type *BaseTy = nullptr;
-    if (BaseSPVTy->isTypeVector()) {
+    if (isUntypedAccessChainOpCode(OC)) {
+      // For untyped access chains the Base Type operand already is the type
+      // being indexed, so it has to be used as is.
+      BaseTy = transType(BaseSPVTy);
+    } else if (BaseSPVTy->isTypeVector() || BaseSPVTy->isTypeVectorIdEXT()) {
       auto *VecCompTy = BaseSPVTy->getVectorComponentType();
       if (VecCompTy->isTypePointer())
         BaseTy = transType(VecCompTy->getPointerElementType());
@@ -2495,7 +2579,15 @@ Value *SPIRVToLLVM::transValueWithoutDecoration(SPIRVValue *BV, Function *F,
       V = GEP;
     } else {
       auto *CT = cast<Constant>(Base);
-      V = ConstantExpr::getGetElementPtr(BaseTy, CT, Index, IsInbound);
+      SmallVector<Constant *, 4> ConstIndexList =
+          map_to_vector(Index, [](Value *V) { return cast<Constant>(V); });
+      V = ConstantExpr::getGetElementPtr(M->getDataLayout(), BaseTy, CT,
+                                         ConstIndexList, IsInbound);
+      if (!BM->getErrorLog().checkError(
+              V != nullptr, SPIRVEC_InvalidInstruction,
+              "OpAccessChain cannot be represented as a "
+              "canonical constant ptradd"))
+        return nullptr;
     }
     return mapValue(BV, V);
   }
@@ -2544,6 +2636,7 @@ Value *SPIRVToLLVM::transValueWithoutDecoration(SPIRVValue *BV, Function *F,
     }
 
     switch (static_cast<size_t>(BV->getType()->getOpCode())) {
+    case OpTypeVectorIdEXT:
     case OpTypeVector: {
       if (!HasRtValues)
         return mapValue(BV, ConstantVector::get(CV));
@@ -2612,7 +2705,8 @@ Value *SPIRVToLLVM::transValueWithoutDecoration(SPIRVValue *BV, Function *F,
     if (BB) {
       Builder.SetInsertPoint(BB);
     }
-    if (CE->getComposite()->getType()->isTypeVector()) {
+    if (CE->getComposite()->getType()->isTypeVector() ||
+        CE->getComposite()->getType()->isTypeVectorIdEXT()) {
       assert(CE->getIndices().size() == 1 && "Invalid index");
       return mapValue(
           BV, Builder.CreateExtractElement(
@@ -2640,7 +2734,8 @@ Value *SPIRVToLLVM::transValueWithoutDecoration(SPIRVValue *BV, Function *F,
     if (BB) {
       Builder.SetInsertPoint(BB);
     }
-    if (CI->getComposite()->getType()->isTypeVector()) {
+    if (CI->getComposite()->getType()->isTypeVector() ||
+        CI->getComposite()->getType()->isTypeVectorIdEXT()) {
       assert(CI->getIndices().size() == 1 && "Invalid index");
       return mapValue(
           BV, Builder.CreateInsertElement(
@@ -2666,6 +2761,32 @@ Value *SPIRVToLLVM::transValueWithoutDecoration(SPIRVValue *BV, Function *F,
 
   case OpVectorShuffle: {
     auto *VS = static_cast<SPIRVVectorShuffle *>(BV);
+    if (BV->getType()->isTypeVectorIdEXT()) {
+      unsigned ResCount =
+          cast<FixedVectorType>(transType(BV->getType()))->getNumElements();
+      if (!BM->getErrorLog().checkError(
+              ResCount == VS->getComponents().size(),
+              SPIRVEC_InvalidInstruction,
+              "VectorShuffle: result component count must match the number of "
+              "components selected\n"))
+        return nullptr;
+    }
+    // Each component index must be within range (FFFFFFFF or in [0, N-1]
+    // where N is the total number of components of the logically concatenated
+    // 2 vectors). Check here for both OpTypeVector and OpTypeVectorIdEXT.
+    SPIRVType *V1Ty = VS->getVector1()->getType();
+    SPIRVType *V2Ty = VS->getVector2()->getType();
+    unsigned NumTotalComps =
+        cast<FixedVectorType>(transType(V1Ty))->getNumElements() +
+        cast<FixedVectorType>(transType(V2Ty))->getNumElements();
+    for (SPIRVWord Comp : VS->getComponents()) {
+      if (Comp == static_cast<SPIRVWord>(0xFFFFFFFF))
+        continue;
+      if (!BM->getErrorLog().checkError(
+              Comp < NumTotalComps, SPIRVEC_InvalidInstruction,
+              "VectorShuffle: selected component index is out of range\n"))
+        return nullptr;
+    }
     std::vector<Constant *> Components;
     IntegerType *Int32Ty = IntegerType::get(*Context, 32);
     for (auto I : VS->getComponents()) {
@@ -2729,6 +2850,7 @@ Value *SPIRVToLLVM::transValueWithoutDecoration(SPIRVValue *BV, Function *F,
         Args, BC->getName(), BB);
     setCallingConv(Call);
     setAttrByCalledFunc(Call);
+    applyFPFastMathModeDecorations(BV, Call);
     return mapValue(BV, Call);
   }
 
@@ -2740,12 +2862,22 @@ Value *SPIRVToLLVM::transValueWithoutDecoration(SPIRVValue *BV, Function *F,
     SPIRVFunctionPointerCallINTEL *BC =
         static_cast<SPIRVFunctionPointerCallINTEL *>(BV);
     auto *V = transValue(BC->getCalledValue(), F, BB);
-    auto *SpirvFnTy = BC->getCalledValue()->getType()->getPointerElementType();
-    auto *FnTy = cast<FunctionType>(transType(SpirvFnTy));
-    auto *Call = CallInst::Create(
-        FnTy, V, transValue(BC->getArgumentValues(), F, BB), BC->getName(), BB);
-    transFunctionPointerCallArgumentAttributes(
-        BV, Call, static_cast<SPIRVTypeFunction *>(SpirvFnTy));
+    std::vector<Value *> Args = transValue(BC->getArgumentValues(), F, BB);
+    SPIRVType *SpirvPtrTy = BC->getCalledValue()->getType();
+    FunctionType *FnTy = nullptr;
+    if (SpirvPtrTy->isTypeUntypedPointerKHR()) {
+      // An untyped function pointer has no pointee type, so rebuild the
+      // signature from the call's return and argument types.
+      SmallVector<Type *, 8> ArgTys;
+      for (Value *Arg : Args)
+        ArgTys.push_back(Arg->getType());
+      FnTy = FunctionType::get(transType(BC->getType()), ArgTys,
+                               /*isVarArg=*/false);
+    } else {
+      FnTy = cast<FunctionType>(transType(SpirvPtrTy->getPointerElementType()));
+    }
+    auto *Call = CallInst::Create(FnTy, V, Args, BC->getName(), BB);
+    transFunctionPointerCallArgumentAttributes(BV, Call, BC);
     // Assuming we are calling a regular device function
     Call->setCallingConv(CallingConv::SPIR_FUNC);
     // Don't set attributes, because at translation time we don't know which
@@ -3131,7 +3263,19 @@ Value *SPIRVToLLVM::transValueWithoutDecoration(SPIRVValue *BV, Function *F,
     if (isCvtOpCode(OC) && OC != OpGenericCastToPtrExplicit) {
       auto *BI = static_cast<SPIRVInstruction *>(BV);
       Value *Inst = nullptr;
-      if (BI->hasFPRoundingMode() || BI->isSaturatedConversion()) {
+      auto IsMiniFloatOrInt4 = [](SPIRVType *Ty) {
+        return Ty->isTypeFloat(8, FPEncodingFloat8E4M3EXT) ||
+               Ty->isTypeFloat(8, FPEncodingFloat8E5M2EXT) ||
+               Ty->isTypeFloat(4, FPEncodingFloat4E2M1EXT) ||
+               Ty->isTypeFloat(4, internal::FPEncodingFloat4E2M1INTEL) ||
+               Ty->isTypeInt(4);
+      };
+      // Check both sides: the encoding may be on the source (e.g. an upcast
+      // out of Float4E2M1) rather than the result.
+      if ((BI->hasFPRoundingMode() || BI->isSaturatedConversion()) &&
+          !IsMiniFloatOrInt4(BI->getType()) &&
+          !IsMiniFloatOrInt4(
+              static_cast<SPIRVUnary *>(BI)->getOperand(0)->getType())) {
         Inst = transSPIRVBuiltinFromInst(BI, BB);
       } else if (BI->getType()->isTypeCooperativeMatrixKHR()) {
         // For cooperative matrix conversions generate __builtin_spirv
@@ -3148,6 +3292,8 @@ Value *SPIRVToLLVM::transValueWithoutDecoration(SPIRVValue *BV, Function *F,
             OutMatrixElementTy->isTypeFloat(8, FPEncodingFloat8E5M2EXT) ||
             InMatrixElementTy->isTypeFloat(8, FPEncodingFloat8E4M3EXT) ||
             InMatrixElementTy->isTypeFloat(8, FPEncodingFloat8E5M2EXT) ||
+            OutMatrixElementTy->isTypeFloat(4, FPEncodingFloat4E2M1EXT) ||
+            InMatrixElementTy->isTypeFloat(4, FPEncodingFloat4E2M1EXT) ||
             OutMatrixElementTy->isTypeFloat(
                 4, internal::FPEncodingFloat4E2M1INTEL) ||
             InMatrixElementTy->isTypeFloat(4,
@@ -3739,7 +3885,7 @@ void SPIRVToLLVM::transOCLBuiltinFromInstPreproc(
           IntegerType::get(
               *Context,
               Args[0]->getType()->getVectorComponentType()->getBitWidth()),
-          BT->getVectorComponentCount());
+          cast<FixedVectorType>(transType(BT))->getNumElements());
     else
       llvm_unreachable("invalid compare instruction");
   }
@@ -3957,7 +4103,7 @@ Type *SPIRVToLLVM::getTypedPtrFromUntypedOperand(SPIRVValue *Val, Type *RetTy) {
         reinterpret_cast<SPIRVAccessChainBase *>(Val)->getBaseType();
     if (BaseTy->isTypeArray())
       Ty = transType(BaseTy->getArrayElementType());
-    else if (BaseTy->isTypeVector())
+    else if (BaseTy->isTypeVector() || BaseTy->isTypeVectorIdEXT())
       Ty = transType(BaseTy->getVectorComponentType());
     else
       Ty = transType(BaseTy);
@@ -4093,6 +4239,9 @@ Instruction *SPIRVToLLVM::transSPIRVBuiltinFromInst(SPIRVInstruction *BI,
   case internal::OpClampConvertFToSINTEL:
   case internal::OpStochasticRoundFToFINTEL:
   case internal::OpClampStochasticRoundFToSINTEL:
+  // Old opcodes, for backward compatibility.
+  case internal::OpClampConvertFToFINTEL:
+  case internal::OpClampStochasticRoundFToFINTEL:
     AddRetTypePostfix = true;
     break;
   default: {
@@ -4214,6 +4363,12 @@ bool SPIRVToLLVM::translate() {
     transAuxDataInst(EI);
   }
 
+  // Only AMD targets emit these helpers, so only AMD targets reconstruct them.
+  // Runs after AuxData: ValueMap still points at the helper calls, and
+  // copyMetadata carries their restored metadata to the atomicrmw.
+  if (M->getTargetTriple().getVendor() == Triple::AMD)
+    lowerAtomicWrapCalls(M);
+
   eraseUselessFunctions(M);
 
   DbgTran->addDbgInfoVersion();
@@ -4223,41 +4378,60 @@ bool SPIRVToLLVM::translate() {
 }
 
 bool SPIRVToLLVM::transAddressingModel() {
-  // No -G: LLVM auto-injects -G1 for spir triples, and emitting our own
-  // would shift getDefaultGlobalsAddressSpace() away from AS 0 (the LLVM
-  // convention for llvm.global.annotations / llvm.metadata fields).
+  // The datalayout depends on the triple, so resolve triple first.
+  Triple OverrideTT;
+  StringRef Override = BM->getTargetTripleOverride();
+  if (!Override.empty()) {
+    OverrideTT = Triple(Triple::normalize(Override));
+    SPIRVCKRT(OverrideTT.getArch() != Triple::UnknownArch,
+              InvalidTargetTripleOverride, Override.str());
+  }
+
   auto AppendAddrSpaceModifiers = [this](std::string &DL) {
+    // A target datalayout may already pin these; only override on divergence.
+    DataLayout Base(DL);
     unsigned PrivateAS = BM->mapAddrSpace(SPIRAS_Private);
-    if (PrivateAS != SPIRAS_Private)
+    if (PrivateAS != Base.getAllocaAddrSpace())
       DL += "-A" + std::to_string(PrivateAS);
     unsigned ProgramAS = BM->getFunctionProgramAddrSpace();
-    if (ProgramAS != 0)
+    if (ProgramAS != Base.getProgramAddressSpace())
       DL += "-P" + std::to_string(ProgramAS);
   };
 
+  auto SetTripleAndDataLayout = [&](const char *SPIRTriple,
+                                    const char *SPIRDataLayout) {
+    Triple TT = Override.empty() ? Triple(SPIRTriple) : OverrideTT;
+    M->setTargetTriple(TT);
+    // A non-SPIR target sizes pointers per address space (AMDGPU: 32-bit
+    // local/private, 64-bit global/constant/flat); SPIR's uniform 64-bit
+    // layout would misreport them. No -G on the SPIR path: LLVM auto-injects
+    // -G1 for spir triples, and emitting our own would shift
+    // getDefaultGlobalsAddressSpace() away from AS 0 (the LLVM convention for
+    // llvm.global.annotations / llvm.metadata fields).
+    std::string DL = TT.isSPIR() || TT.isSPIRV() ? std::string(SPIRDataLayout)
+                                                 : TT.computeDataLayout();
+    AppendAddrSpaceModifiers(DL);
+    M->setDataLayout(DL);
+  };
+
   switch (BM->getAddressingModel()) {
-  case AddressingModelPhysical64: {
-    M->setTargetTriple(Triple(SPIR_TARGETTRIPLE64));
-    std::string DL = SPIR_DATALAYOUT64;
-    AppendAddrSpaceModifiers(DL);
-    M->setDataLayout(DL);
+  case AddressingModelPhysical64:
+    SetTripleAndDataLayout(SPIR_TARGETTRIPLE64, SPIR_DATALAYOUT64);
     break;
-  }
-  case AddressingModelPhysical32: {
-    M->setTargetTriple(Triple(SPIR_TARGETTRIPLE32));
-    std::string DL = SPIR_DATALAYOUT32;
-    AppendAddrSpaceModifiers(DL);
-    M->setDataLayout(DL);
+  case AddressingModelPhysical32:
+    SetTripleAndDataLayout(SPIR_TARGETTRIPLE32, SPIR_DATALAYOUT32);
     break;
-  }
   case AddressingModelLogical:
-    // Do not set target triple and data layout
+    // No datalayout; the override still names the target.
+    if (!Override.empty())
+      M->setTargetTriple(OverrideTT);
     break;
   default:
     SPIRVCKRT(0, InvalidAddressingModel,
               "Actual addressing mode is " +
                   std::to_string(BM->getAddressingModel()));
   }
+
   return true;
 }
 
@@ -4435,6 +4609,14 @@ void SPIRVToLLVM::transIntelFPGADecorations(SPIRVValue *BV, Value *V) {
     auto *AL = dyn_cast<AllocaInst>(Inst);
     Type *AllocatedTy = AL ? AL->getAllocatedType() : Inst->getType();
 
+    // A value with no decorations of its own can contribute Intel FPGA
+    // annotations only through struct-member decorations on an alloca of
+    // struct type. Skip the boilerplate work for all other undecorated values.
+    const bool MaybeStructMemberAnnot =
+        AL && BV->getType()->getPointerElementType()->isTypeStruct();
+    if (BV->getNumDecorations() == 0 && !MaybeStructMemberAnnot)
+      return;
+
     IRBuilder<> Builder(Inst->getParent());
 
     Type *Int8PtrTyPrivate =
@@ -4447,7 +4629,7 @@ void SPIRVToLLVM::transIntelFPGADecorations(SPIRVValue *BV, Value *V) {
     Value *UndefInt32 = PoisonValue::get(Int32Ty);
     Constant *NullPtrConst = Constant::getNullValue(PtrTyConstant);
 
-    if (AL && BV->getType()->getPointerElementType()->isTypeStruct()) {
+    if (MaybeStructMemberAnnot) {
       auto *ST = BV->getType()->getPointerElementType();
       SPIRVTypeStruct *STS = static_cast<SPIRVTypeStruct *>(ST);
 
@@ -4670,9 +4852,9 @@ void SPIRVToLLVM::transGlobalAnnotations() {
   }
 }
 
-static llvm::MDNode *
-transDecorationsToMetadataList(llvm::LLVMContext *Context,
-                               std::vector<SPIRVDecorate const *> Decorates) {
+static llvm::MDNode *transDecorationsToMetadataList(
+    llvm::LLVMContext *Context,
+    std::vector<SPIRVDecorateGeneric const *> Decorates) {
   SmallVector<Metadata *, 4> MDs;
   MDs.reserve(Decorates.size());
   for (const auto *Deco : Decorates) {
@@ -4720,6 +4902,15 @@ transDecorationsToMetadataList(llvm::LLVMContext *Context,
       OPs.push_back(StrMD);
       break;
     }
+    case DecorationUniformId: {
+      SPIRVId ScopeId = Deco->getVecLiteral()[0];
+      auto *ScopeConst =
+          static_cast<SPIRVConstant *>(Deco->getModule()->getValue(ScopeId));
+      auto *const ScopeMD = ConstantAsMetadata::get(ConstantInt::get(
+          Type::getInt32Ty(*Context), ScopeConst->getZExtIntValue()));
+      OPs.push_back(ScopeMD);
+      break;
+    }
     default: {
       for (const SPIRVWord Lit : Deco->getVecLiteral()) {
         auto *const LitMD = ConstantAsMetadata::get(
@@ -4739,7 +4930,8 @@ void SPIRVToLLVM::transDecorationsToMetadata(SPIRVValue *BV, Value *V) {
     return;
 
   auto SetDecorationsMetadata = [&](auto V) {
-    std::vector<SPIRVDecorate const *> Decorates = BV->getDecorations();
+    std::vector<SPIRVDecorateGeneric const *> Decorates =
+        BV->getAllDecorations();
     if (!Decorates.empty()) {
       MDNode *MDList = transDecorationsToMetadataList(Context, Decorates);
       V->setMetadata(SPIRV_MD_DECORATIONS, MDList);
@@ -4950,7 +5142,7 @@ void SPIRVToLLVM::transFunctionDecorationsToMetadata(SPIRVFunction *BF,
   addKernelArgumentMetadata(Context, SPIRV_MD_PARAMETER_DECORATIONS, BF, F,
                             [this](SPIRVFunctionParameter *Arg) {
                               return transDecorationsToMetadataList(
-                                  Context, Arg->getDecorations());
+                                  Context, Arg->getAllDecorations());
                             });
 }
 
@@ -5280,7 +5472,7 @@ bool SPIRVToLLVM::transOCLMetadata(SPIRVFunction *BF) {
   addKernelArgumentMetadata(Context, SPIRV_MD_PARAMETER_DECORATIONS, BF, F,
                             [this](SPIRVFunctionParameter *Arg) {
                               return transDecorationsToMetadataList(
-                                  Context, Arg->getDecorations());
+                                  Context, Arg->getAllDecorations());
                             });
   return true;
 }
@@ -5612,6 +5804,45 @@ void SPIRVToLLVM::transAuxDataInst(SPIRVExtInst *BC) {
   assert(BC->getExtSetKind() == SPIRV::SPIRVEIS_NonSemantic_AuxData);
   if (!BC->getModule()->preserveAuxData())
     return;
+  auto Args = BC->getArguments();
+
+  // Metadata Value operands start at Args[2].
+  auto TransMDValues = [&]() {
+    SmallVector<Metadata *> MetadataArgs;
+    for (size_t CurArg = 2; CurArg < Args.size(); CurArg++) {
+      auto *Arg = BC->getModule()->get<SPIRVEntry>(Args[CurArg]);
+      // For metadata, the metadata values can be either values or strings.
+      if (Arg->getOpCode() == OpString) {
+        auto *ArgAsStr = static_cast<SPIRVString *>(Arg);
+        MetadataArgs.push_back(MDString::get(*Context, ArgAsStr->getStr()));
+      } else {
+        auto *ArgAsVal = static_cast<SPIRVValue *>(Arg);
+        auto *TranslatedMD = transValue(ArgAsVal, nullptr, nullptr);
+        MetadataArgs.push_back(ValueAsMetadata::get(TranslatedMD));
+      }
+    }
+    return MDNode::get(*Context, MetadataArgs);
+  };
+
+  // InstructionMetadata targets an instruction, not a global object, so it
+  // is handled separately before the GlobalObject-based switch below.
+  if (BC->getExtOp() == NonSemanticAuxData::InstructionMetadata) {
+    auto *Target = BC->getModule()->getValue(Args[0]);
+    Value *V = getTranslatedValue(Target);
+    if (auto *Inst = dyn_cast_or_null<Instruction>(V)) {
+      const std::string &MDName =
+          BC->getModule()->get<SPIRVString>(Args[1])->getStr();
+      // If this metadata is already attached, skip it.
+      if (Inst->hasMetadata(MDName))
+        return;
+      Inst->setMetadata(MDName, TransMDValues());
+    } else {
+      LLVM_DEBUG(dbgs() << "InstructionMetadata target is not an Instruction; "
+                           "ignoring.\n");
+    }
+    return;
+  }
+
   switch (BC->getExtOp()) {
   case NonSemanticAuxData::FunctionAttribute:
   case NonSemanticAuxData::GlobalVariableAttribute:
@@ -5622,7 +5853,6 @@ void SPIRVToLLVM::transAuxDataInst(SPIRVExtInst *BC) {
   default:
     return;
   }
-  auto Args = BC->getArguments();
   // Arg 0 is common to all instructions in this set: it identifies the
   // global object the auxiliary data is attached to.
   auto *Arg0 = BC->getModule()->getValue(Args[0]);
@@ -5673,22 +5903,7 @@ void SPIRVToLLVM::transAuxDataInst(SPIRVExtInst *BC) {
     // If this metadata was specially handled and added elsewhere, skip it.
     if (GO->hasMetadata(AttrOrMDName))
       return;
-    SmallVector<Metadata *> MetadataArgs;
-    // Process the metadata values.
-    for (size_t CurArg = 2; CurArg < Args.size(); CurArg++) {
-      auto *Arg = BC->getModule()->get<SPIRVEntry>(Args[CurArg]);
-      // For metadata, the metadata values can be either values or strings.
-      if (Arg->getOpCode() == OpString) {
-        auto *ArgAsStr = static_cast<SPIRVString *>(Arg);
-        MetadataArgs.push_back(
-            MDString::get(GO->getContext(), ArgAsStr->getStr()));
-      } else {
-        auto *ArgAsVal = static_cast<SPIRVValue *>(Arg);
-        auto *TranslatedMD = transValue(ArgAsVal, nullptr, nullptr);
-        MetadataArgs.push_back(ValueAsMetadata::get(TranslatedMD));
-      }
-    }
-    GO->setMetadata(AttrOrMDName, MDNode::get(*Context, MetadataArgs));
+    GO->setMetadata(AttrOrMDName, TransMDValues());
     break;
   }
   case NonSemanticAuxData::Linkage: {
@@ -5961,12 +6176,108 @@ SPIRVModuleTextReport formatSpirvReport(const SPIRVModuleReport &Report) {
   return TextReport;
 }
 
+#ifdef LLVM_SPIRV_HAVE_SPIRV_TOOLS
+static std::optional<spv_target_env>
+getSPIRVToolsTargetEnv(VersionNumber Version) {
+  switch (Version) {
+  case VersionNumber::SPIRV_1_0:
+    return SPV_ENV_UNIVERSAL_1_0;
+  case VersionNumber::SPIRV_1_1:
+    return SPV_ENV_UNIVERSAL_1_1;
+  case VersionNumber::SPIRV_1_2:
+    return SPV_ENV_UNIVERSAL_1_2;
+  case VersionNumber::SPIRV_1_3:
+    return SPV_ENV_UNIVERSAL_1_3;
+  case VersionNumber::SPIRV_1_4:
+    return SPV_ENV_UNIVERSAL_1_4;
+  case VersionNumber::SPIRV_1_5:
+    return SPV_ENV_UNIVERSAL_1_5;
+  case VersionNumber::SPIRV_1_6:
+    return SPV_ENV_UNIVERSAL_1_6;
+  default:
+    return std::nullopt;
+  }
+}
+
+static bool validateSPIRVBinary(std::istream &IS, std::string &Binary,
+                                std::string &ErrMsg) {
+  Binary.assign(std::istreambuf_iterator<char>(IS),
+                std::istreambuf_iterator<char>());
+  if (Binary.size() % sizeof(uint32_t) != 0) {
+    ErrMsg = "SPIR-V validation failed: input size is not a multiple of 4 "
+             "bytes";
+    return false;
+  }
+
+  std::vector<uint32_t> Words(Binary.size() / sizeof(uint32_t));
+  if (!Binary.empty())
+    std::memcpy(Words.data(), Binary.data(), Binary.size());
+
+  if (Words.size() < 5) {
+    ErrMsg = "SPIR-V validation failed: incomplete SPIR-V header";
+    return false;
+  }
+
+  const auto TargetEnv =
+      getSPIRVToolsTargetEnv(static_cast<VersionNumber>(Words[1]));
+  if (!TargetEnv) {
+    ErrMsg = "SPIR-V validation failed: unsupported SPIR-V version";
+    return false;
+  }
+
+  std::string ValidationError;
+  spvtools::SpirvTools Validator(*TargetEnv);
+  Validator.SetMessageConsumer(
+      [&ValidationError](spv_message_level_t, const char *,
+                         const spv_position_t &,
+                         const char *Message) { ValidationError = Message; });
+  if (Validator.Validate(Words))
+    return true;
+
+  ErrMsg = "SPIR-V validation failed";
+  if (!ValidationError.empty())
+    ErrMsg += ": " + ValidationError;
+  return false;
+}
+#endif
+
 std::unique_ptr<SPIRVModule> readSpirvModule(std::istream &IS,
                                              const SPIRV::TranslatorOpts &Opts,
                                              std::string &ErrMsg) {
-  std::unique_ptr<SPIRVModule> BM(SPIRVModule::createSPIRVModule(Opts));
+  const SPIRV::TranslatorOpts *EffectiveOpts = &Opts;
+  SPIRV::TranslatorOpts AdjustedOpts;
+  if (!Opts.getSPIRVTargetTriple().empty()) {
+    AdjustedOpts = Opts;
+    if (!AdjustedOpts.deriveTargetAddrSpaces()) {
+      ErrMsg = ("No address space map for target triple '" +
+                Twine(Opts.getSPIRVTargetTriple()) + "'")
+                   .str();
+      return nullptr;
+    }
+    EffectiveOpts = &AdjustedOpts;
+  }
+  std::unique_ptr<SPIRVModule> BM(
+      SPIRVModule::createSPIRVModule(*EffectiveOpts));
 
+#ifdef LLVM_SPIRV_HAVE_SPIRV_TOOLS
+  if (EffectiveOpts->isSPIRVValidationEnabled() && !SPIRVUseTextFormat) {
+    std::string Binary;
+    if (!validateSPIRVBinary(IS, Binary, ErrMsg))
+      return nullptr;
+
+    std::istringstream ValidatedInput(Binary, std::ios::in | std::ios::binary);
+    ValidatedInput >> *BM;
+  } else {
+    IS >> *BM;
+  }
+#else
+  if (EffectiveOpts->isSPIRVValidationEnabled()) {
+    ErrMsg = "SPIR-V validation was requested, but this build lacks "
+             "SPIR-V Tools validation support";
+    return nullptr;
+  }
   IS >> *BM;
+#endif
   if (!BM->isModuleValid()) {
     BM->getError(ErrMsg);
     return nullptr;
@@ -6048,7 +6359,10 @@ bool llvm::readSpirv(LLVMContext &C, const SPIRV::TranslatorOpts &Opts,
     return false;
   }
 
-  M = convertSpirvToLLVM(C, *BM, Opts, ErrMsg).release();
+  // readSpirvModule normalizes the target triple and derives the address
+  // space map and then builds the module. Take Opts from the module to
+  // avoid divergence.
+  M = convertSpirvToLLVM(C, *BM, BM->getTranslationOpts(), ErrMsg).release();
 
   if (!M)
     return false;
@@ -6059,9 +6373,8 @@ bool llvm::readSpirv(LLVMContext &C, const SPIRV::TranslatorOpts &Opts,
   return true;
 }
 
-bool llvm::getSpecConstInfo(std::istream &IS,
-                            std::vector<SpecConstInfoTy> &SpecConstInfo) {
-  std::unique_ptr<SPIRVModule> BM(SPIRVModule::createSPIRVModule());
+static bool getSpecConstInfoImpl(std::istream &IS, SPIRVModule *BM,
+                                 std::vector<SpecConstInfoTy> &SpecConstInfo) {
   BM->setAutoAddExtensions(false);
   SPIRVDecoder D(IS, *BM);
   SPIRVWord Magic;
@@ -6138,6 +6451,18 @@ bool llvm::getSpecConstInfo(std::istream &IS,
     }
   }
   return !IS.bad();
+}
+
+bool llvm::getSpecConstInfo(std::istream &IS,
+                            std::vector<SpecConstInfoTy> &SpecConstInfo) {
+  std::unique_ptr<SPIRVModule> BM(SPIRVModule::createSPIRVModule());
+  return getSpecConstInfoImpl(IS, BM.get(), SpecConstInfo);
+}
+
+bool llvm::getSpecConstInfo(std::istream &IS, const SPIRV::TranslatorOpts &Opts,
+                            std::vector<SpecConstInfoTy> &SpecConstInfo) {
+  std::unique_ptr<SPIRVModule> BM(SPIRVModule::createSPIRVModule(Opts));
+  return getSpecConstInfoImpl(IS, BM.get(), SpecConstInfo);
 }
 
 // clang-format off

@@ -134,7 +134,7 @@ static Value *emitX86RoundImmediate(CodeGenFunction &CGF, Value *X,
 static Value *EmitX86MaskedStore(CodeGenFunction &CGF, ArrayRef<Value *> Ops,
                                  Align Alignment) {
   Value *Ptr = CGF.Builder.CreateAddrSpaceCast(
-      Ops[0], llvm::PointerType::getUnqual(Ops[1]->getType()));
+      Ops[0], llvm::PointerType::getUnqual(Ops[1]->getContext()));
 
   Value *MaskVec = getMaskVecValue(
       CGF, Ops[2],
@@ -147,7 +147,7 @@ static Value *EmitX86MaskedLoad(CodeGenFunction &CGF, ArrayRef<Value *> Ops,
                                 Align Alignment) {
   llvm::Type *Ty = Ops[1]->getType();
   Value *Ptr = CGF.Builder.CreateAddrSpaceCast(
-      Ops[0], llvm::PointerType::getUnqual(Ops[1]->getType()));
+      Ops[0], llvm::PointerType::getUnqual(Ops[1]->getContext()));
 
   Value *MaskVec = getMaskVecValue(
       CGF, Ops[2], cast<llvm::FixedVectorType>(Ty)->getNumElements());
@@ -970,16 +970,6 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
   case X86::BI__builtin_ia32_tzcnt_u64: {
     Function *F = CGM.getIntrinsic(Intrinsic::cttz, Ops[0]->getType());
     return Builder.CreateCall(F, {Ops[0], Builder.getInt1(false)});
-  }
-  case X86::BI__builtin_ia32_pdep_si:
-  case X86::BI__builtin_ia32_pdep_di: {
-    Function *F = CGM.getIntrinsic(Intrinsic::pdep, Ops[0]->getType());
-    return Builder.CreateCall(F, Ops);
-  }
-  case X86::BI__builtin_ia32_pext_si:
-  case X86::BI__builtin_ia32_pext_di: {
-    Function *F = CGM.getIntrinsic(Intrinsic::pext, Ops[0]->getType());
-    return Builder.CreateCall(F, Ops);
   }
   case X86::BI__builtin_ia32_undef128:
   case X86::BI__builtin_ia32_undef256:
@@ -2372,6 +2362,20 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
       Function *F = CGM.getIntrinsic(Intrinsic::sqrt, Ops[0]->getType());
       return Builder.CreateCall(F, Ops[0]);
     }
+  }
+
+  case X86::BI__builtin_ia32_pmulhw128:
+  case X86::BI__builtin_ia32_pmulhw256:
+  case X86::BI__builtin_ia32_pmulhw512: {
+    Function *F = CGM.getIntrinsic(Intrinsic::smulh, Ops[0]->getType());
+    return Builder.CreateCall(F, {Ops[0], Ops[1]});
+  }
+
+  case X86::BI__builtin_ia32_pmulhuw128:
+  case X86::BI__builtin_ia32_pmulhuw256:
+  case X86::BI__builtin_ia32_pmulhuw512: {
+    Function *F = CGM.getIntrinsic(Intrinsic::umulh, Ops[0]->getType());
+    return Builder.CreateCall(F, {Ops[0], Ops[1]});
   }
 
   case X86::BI__builtin_ia32_pmuludq128:

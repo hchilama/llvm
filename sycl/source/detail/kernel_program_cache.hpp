@@ -167,8 +167,7 @@ public:
     bool operator()(const ProgramCacheKeyT &LHS,
                     const ProgramCacheKeyT &RHS) const {
       // Check equality of SerializedObj (Spec const)
-      return std::equal(LHS.first.first.begin(), LHS.first.first.end(),
-                        RHS.first.first.begin()) &&
+      return LHS.first.first == RHS.first.first &&
              // Check equality of imageId
              LHS.first.second == RHS.first.second &&
              // Check equality of devices
@@ -687,9 +686,7 @@ public:
     }
   }
 
-  /// Clears cache state.
-  ///
-  /// This member function should only be used in unit tests.
+  /// Clears cache state during out-of-memory recovery and in unit tests.
   void reset() {
     std::lock_guard<std::mutex> EvictionListLock(MProgramEvictionListMutex);
     std::lock_guard<std::mutex> L1(MProgramCacheMutex);
@@ -812,6 +809,8 @@ public:
   }
 
   void removeAllRelatedEntries(uint32_t ImageId) {
+    // Keep the lock order consistent with evictPrograms() and reset().
+    auto LockedEvictionList = acquireEvictionList();
     auto LockedCache = acquireCachedPrograms();
     ProgramCache &ProgCache = LockedCache.get();
 
@@ -823,13 +822,12 @@ public:
 
     auto Key = (*It).second;
     removeProgramByKey(Key, ProgCache);
-    {
-      auto LockedEvictionList = acquireEvictionList();
-      LockedEvictionList.get().erase(Key);
-    }
+    LockedEvictionList.get().erase(Key);
   }
 
 private:
+  // MProgramEvictionListMutex must be acquired before MProgramCacheMutex when
+  // both mutexes are needed.
   std::mutex MProgramCacheMutex;
   std::mutex MKernelsPerProgramCacheMutex;
 

@@ -501,6 +501,7 @@ ur_result_t urQueueCreate(
   }
 
   int ForceComputeIndex = -1; // Use default/round-robin.
+  std::optional<int32_t> Priority;
   if (Props) {
     if (Props->pNext) {
       const ur_base_properties_t *extendedDesc =
@@ -510,6 +511,12 @@ ur_result_t urQueueCreate(
             reinterpret_cast<const ur_queue_index_properties_t *>(extendedDesc);
         ForceComputeIndex = IndexProperties->computeIndex;
       }
+    }
+    if (const auto *PriorityProperties =
+            find_stype_node<ur_exp_queue_priority_properties_t>(Props)) {
+      if (Flags & (UR_QUEUE_FLAG_PRIORITY_LOW | UR_QUEUE_FLAG_PRIORITY_HIGH))
+        return UR_RESULT_ERROR_INVALID_QUEUE_PROPERTIES;
+      Priority = PriorityProperties->priority;
     }
   }
 
@@ -548,7 +555,7 @@ ur_result_t urQueueCreate(
   try {
     *Queue = new ur::level_zero::v1::ur_queue_handle_t_(
         ZeComputeCommandQueues, ZeCopyCommandQueues, Context, Device, true,
-        Flags, ForceComputeIndex);
+        Flags, ForceComputeIndex, Priority);
   } catch (const std::bad_alloc &) {
     return UR_RESULT_ERROR_OUT_OF_HOST_MEMORY;
   } catch (...) {
@@ -588,9 +595,9 @@ ur_result_t urQueueCreate(
     UR_CALL(warmupQueueGroup(false, QueueGroup.UpperIndex -
                                         QueueGroup.LowerIndex + 1));
     if (Q->useCopyEngine()) {
-      const auto &QueueGroup = Q->CopyQueueGroupsByTID.get();
-      UR_CALL(warmupQueueGroup(true, QueueGroup.UpperIndex -
-                                         QueueGroup.LowerIndex + 1));
+      const auto &CopyQueueGroup = Q->CopyQueueGroupsByTID.get();
+      UR_CALL(warmupQueueGroup(true, CopyQueueGroup.UpperIndex -
+                                         CopyQueueGroup.LowerIndex + 1));
     }
     // TODO: warmup event pools. Both host-visible and device-only.
   }
@@ -685,7 +692,7 @@ ur_result_t urQueueRelease(
         }
       }
       if (Queue->UsingImmCmdLists && Queue->OwnZeCommandQueue) {
-        std::scoped_lock<ur_mutex> Lock(Context->ZeCommandListCacheMutex);
+        std::scoped_lock<ur_mutex> CacheLock(Context->ZeCommandListCacheMutex);
         const ur_command_list_info_t &MapEntry = it->second;
         if (MapEntry.CanReuse) {
           // Add commandlist to the cache for future use.
@@ -753,7 +760,6 @@ ur_result_t urQueueGetNativeHandle(
     auto ZeQueue = ur_cast<ze_command_queue_handle_t *>(NativeQueue);
 
     // Extract a Level Zero compute queue handle from the given PI queue
-    auto &QueueGroup = Queue->getQueueGroup(false /*compute*/);
     uint32_t QueueGroupOrdinalUnused;
     *ZeQueue = QueueGroup.getZeQueue(&QueueGroupOrdinalUnused);
     // TODO: How to pass this up in the urQueueGetNativeHandle interface?
@@ -811,7 +817,7 @@ ur_result_t urQueueCreateWithNativeHandle(
   uint32_t NumEntries = 1;
   ::ur_platform_handle_t PlatformOpque{};
   ::ur_adapter_handle_t AdapterHandleOpque =
-      ur::level_zero::common_cast(ur::level_zero::GlobalAdapter);
+      ur::level_zero::common_cast(Context->getPlatform()->Adapter);
   UR_CALL(ur::level_zero::urPlatformGet(AdapterHandleOpque, NumEntries,
                                         &PlatformOpque, nullptr));
 
@@ -920,7 +926,7 @@ ur_result_t urQueueFinish(
     // We can only do so if nothing else was submitted to the queue
     // while we were synchronizing it.
     if (!HoldLock) {
-      std::scoped_lock<ur_shared_mutex> Lock(Queue->Mutex);
+      std::scoped_lock<ur_shared_mutex> ReacquiredLock(Queue->Mutex);
       if (LastCommandEvent == Queue->LastCommandEvent) {
         Queue->LastCommandEvent = nullptr;
       }
@@ -1177,9 +1183,16 @@ ur::level_zero::v1::ur_queue_handle_t_::ur_queue_handle_t_(
     std::vector<ze_command_queue_handle_t> &ComputeQueues,
     std::vector<ze_command_queue_handle_t> &CopyQueues,
     ur_context_handle_t Context, ur_device_handle_t Device,
-    bool OwnZeCommandQueue, ur_queue_flags_t Properties, int ForceComputeIndex)
+    bool OwnZeCommandQueue, ur_queue_flags_t Properties, int ForceComputeIndex,
+    std::optional<int32_t> Priority)
     : Context{Context}, Device{Device}, OwnZeCommandQueue{OwnZeCommandQueue},
       Properties(Properties) {
+  if (Priority)
+    PriorityClass = std::clamp(*Priority, int32_t{-1}, int32_t{1});
+  else if (Properties & UR_QUEUE_FLAG_PRIORITY_LOW)
+    PriorityClass = 1;
+  else if (Properties & UR_QUEUE_FLAG_PRIORITY_HIGH)
+    PriorityClass = -1;
   // Set the type of commandlists the queue will use when user-selected
   // submission mode. Otherwise use env var setting and if unset, use default.
   if (isBatchedSubmission())
@@ -1660,19 +1673,11 @@ void ur::level_zero::v1::ur_queue_handle_t_::clearEndTimeRecordings() {
     auto &Event = Entry.first;
     auto &EndTimeRecording = Entry.second;
 
-    // Write the result back to the event if it is not dead.
-    uint64_t ContextEndTime =
+    // Write the result back to the event if it is not dead. A single
+    // GPU-written timestamp has no separate start value to detect wrap-around
+    // against.
+    Event->RecordEventEndTimestamp =
         (EndTimeRecording & TimestampMaxValue) * ZeTimerResolution;
-
-    // Handle a possible wrap-around (the underlying HW counter is < 64-bit).
-    // Note, it will not report correct time if there were multiple wrap
-    // arounds, and the longer term plan is to enlarge the capacity of the
-    // HW timestamps.
-    if (ContextEndTime < Event->RecordEventStartTimestamp)
-      ContextEndTime += TimestampMaxValue * ZeTimerResolution;
-
-    // Store it in the event.
-    Event->RecordEventEndTimestamp = ContextEndTime;
   }
   EndTimeRecordings.clear();
   EvictedEndTimeRecordings.clear();
@@ -1736,11 +1741,11 @@ bool ur::level_zero::v1::ur_queue_handle_t_::isDiscardEvents() const {
 }
 
 bool ur::level_zero::v1::ur_queue_handle_t_::isPriorityLow() const {
-  return ((this->Properties & UR_QUEUE_FLAG_PRIORITY_LOW) != 0);
+  return PriorityClass > 0;
 }
 
 bool ur::level_zero::v1::ur_queue_handle_t_::isPriorityHigh() const {
-  return ((this->Properties & UR_QUEUE_FLAG_PRIORITY_HIGH) != 0);
+  return PriorityClass < 0;
 }
 
 bool ur::level_zero::v1::ur_queue_handle_t_::isBatchedSubmission() const {
@@ -1887,7 +1892,6 @@ ur::level_zero::v1::ur_queue_handle_t_::getEventFromQueueCache(
   std::list<ur_event_handle_t> *Cache;
 
   if (!IsMultiDevice) {
-    auto Device = this->Device;
     Cache = HostVisible ? &EventCaches[EventCachesDeviceMap[0][Device]]
                         : &EventCaches[EventCachesDeviceMap[1][Device]];
     if (!Cache) {
@@ -2448,6 +2452,14 @@ ur_result_t ur::level_zero::v1::ur_queue_handle_t_::insertActiveBarriers(
   UR_CALL(ActiveBarriers.clear());
 
   if (ActiveBarriersWaitList.Length == 0) {
+    // createAndRetainUrZeEventList allocates the event arrays up front and can
+    // still end up with a zero length if every barrier event had already
+    // completed. Nothing takes ownership of the list on this path, so free it
+    // here instead of leaking it; there are no retained events to collect.
+    std::list<ur_event_handle_t> EventsToBeReleased;
+    UR_CALL(
+        ActiveBarriersWaitList.collectEventsForReleaseAndDestroyUrZeEventList(
+            EventsToBeReleased));
     return UR_RESULT_SUCCESS;
   }
 

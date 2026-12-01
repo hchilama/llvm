@@ -94,6 +94,7 @@ public:
   SPIRVModuleImpl(const SPIRV::TranslatorOpts &Opts) : SPIRVModuleImpl() {
     TranslationOpts = Opts;
     MaxVersion = Opts.getMaxVersion();
+    ErrLog.setErrorHandlingKind(Opts.getErrorHandlingKind());
   }
 
   ~SPIRVModuleImpl() override;
@@ -110,6 +111,8 @@ public:
 
   // Error handling functions
   SPIRVErrorLog &getErrorLog() override { return ErrLog; }
+  // Total size of the input stream, cached once by parseSPIRV.
+  std::streamoff getInputStreamSize() const { return InputStreamSize; }
   SPIRVErrorCode getError(std::string &ErrMsg) override {
     return ErrLog.getError(ErrMsg);
   }
@@ -347,9 +350,9 @@ public:
 
   // Constant creation functions
   SPIRVInstruction *addBranchInst(SPIRVLabel *, SPIRVBasicBlock *) override;
-  SPIRVInstruction *addBranchConditionalInst(SPIRVValue *, SPIRVLabel *,
-                                             SPIRVLabel *,
-                                             SPIRVBasicBlock *) override;
+  SPIRVInstruction *addBranchConditionalInst(
+      SPIRVValue *, SPIRVLabel *, SPIRVLabel *, SPIRVBasicBlock *,
+      const std::vector<SPIRVWord> &BranchWeights = {}) override;
   SPIRVValue *addCompositeConstant(SPIRVType *,
                                    const std::vector<SPIRVValue *> &) override;
   SPIRVEntry *addCompositeConstantContinuedINTEL(
@@ -620,6 +623,7 @@ private:
   SPIRVIdToInstructionSetMap IdToInstSetMap;
   SPIRVIdToBuiltinSetMap IdBuiltinMap;
   SPIRVIdSet NamedId;
+  std::streamoff InputStreamSize = 0;
   SPIRVStringVec StringVec;
   SPIRVMemberNameVec MemberNameVec;
   std::shared_ptr<const SPIRVLine> CurrentLine;
@@ -865,6 +869,7 @@ void SPIRVModuleImpl::layoutEntry(SPIRVEntry *E) {
     if (!BV->getParent())
       addTo(VariableVec, E);
   } break;
+  case OpExtInstWithForwardRefsKHR:
   case OpExtInst: {
     SPIRVExtInst *EI = static_cast<SPIRVExtInst *>(E);
     if ((EI->getExtSetKind() == SPIRVEIS_Debug ||
@@ -992,13 +997,23 @@ SPIRVEntry *SPIRVModuleImpl::getEntry(SPIRVId Id) const {
   if (LocFwd != IdTypeForwardMap.end()) {
     return LocFwd->second;
   }
-  assert(false && "Id is not in map");
+  const_cast<SPIRVModuleImpl *>(this)->getErrorLog().checkError(
+      false, SPIRVEC_InvalidModule,
+      "input SPIR-V module references an id that is not defined: " +
+          std::to_string(Id));
   return nullptr;
 }
 
 SPIRVExtInstSetKind SPIRVModuleImpl::getBuiltinSet(SPIRVId SetId) const {
   auto Loc = IdToInstSetMap.find(SetId);
-  assert(Loc != IdToInstSetMap.end() && "Invalid builtin set id");
+  if (Loc == IdToInstSetMap.end()) {
+    const_cast<SPIRVModuleImpl *>(this)->getErrorLog().checkError(
+        false, SPIRVEC_InvalidModule,
+        "input SPIR-V module references an unknown extended instruction set "
+        "id " +
+            std::to_string(SetId));
+    return SPIRVEIS_Count;
+  }
   return Loc->second;
 }
 
@@ -1678,6 +1693,12 @@ SPIRVEntry *SPIRVModuleImpl::addDebugInfo(SPIRVWord InstId, SPIRVType *TheType,
 
 SPIRVEntry *SPIRVModuleImpl::addAuxData(SPIRVWord InstId, SPIRVType *TheType,
                                         const std::vector<SPIRVWord> &Args) {
+  // Instruction-metadata aux records forward-reference their target
+  // instruction's result <id>.
+  if (InstId == NonSemanticAuxData::InstructionMetadata)
+    return addEntry(new SPIRVExtInstWithForwardRefsKHR(
+        this, getId(), TheType, SPIRVEIS_NonSemantic_AuxData,
+        getExtInstSetId(SPIRVEIS_NonSemantic_AuxData), InstId, Args));
   return addEntry(new SPIRVExtInst(
       this, getId(), TheType, SPIRVEIS_NonSemantic_AuxData,
       getExtInstSetId(SPIRVEIS_NonSemantic_AuxData), InstId, Args));
@@ -1807,7 +1828,14 @@ SPIRVInstruction *SPIRVModuleImpl::addBranchInst(SPIRVLabel *TargetLabel,
 
 SPIRVInstruction *SPIRVModuleImpl::addBranchConditionalInst(
     SPIRVValue *Condition, SPIRVLabel *TrueLabel, SPIRVLabel *FalseLabel,
-    SPIRVBasicBlock *BB) {
+    SPIRVBasicBlock *BB, const std::vector<SPIRVWord> &BranchWeights) {
+  assert((BranchWeights.empty() || BranchWeights.size() == 2) &&
+         "SPIR-V allows either no Branch Weights or exactly two");
+  if (BranchWeights.size() == 2)
+    return addInstruction(
+        new SPIRVBranchConditional(Condition, TrueLabel, FalseLabel, BB,
+                                   BranchWeights[0], BranchWeights[1]),
+        BB);
   return addInstruction(
       new SPIRVBranchConditional(Condition, TrueLabel, FalseLabel, BB), BB);
 }
@@ -2439,11 +2467,8 @@ void SPIRVModuleImpl::addUnknownStructField(SPIRVTypeStruct *Struct, unsigned I,
 static void validateWordCount(SPIRVModuleImpl &M, std::istream &IS,
                               SPIRVWord WordCount) {
   if (!SPIRVUseTextFormat) {
-    std::streampos CurrentPos = IS.tellg();
-    IS.seekg(0, std::ios::end);
-    std::streamoff RemainingBytes = IS.tellg() - CurrentPos;
-    IS.clear();
-    IS.seekg(CurrentPos);
+    // Bounds-check against the total stream size.
+    std::streamoff RemainingBytes = M.getInputStreamSize() - IS.tellg();
 
     std::streamoff ExpectedBytes =
         static_cast<std::streamoff>((WordCount - 1) * sizeof(SPIRVWord));
@@ -2468,7 +2493,13 @@ static SPIRVEntry *parseAndCreateSPIRVEntry(SPIRVWord &WordCount, Op &OpCode,
   }
   validateWordCount(M, IS, WordCount);
   SPIRVEntry *Entry = SPIRVEntry::create(OpCode);
-  assert(Entry);
+  if (!M.getErrorLog().checkError(
+          Entry != nullptr, SPIRVEC_InvalidInstruction,
+          "input SPIR-V module has an invalid or unknown opcode " +
+              std::to_string(OpCode))) {
+    M.setInvalid();
+    return nullptr;
+  }
   Entry->setModule(&M);
   if (Scope && !isModuleScopeAllowedOpCode(OpCode)) {
     Entry->setScope(Scope);
@@ -2543,7 +2574,7 @@ std::istream &SPIRVModuleImpl::parseSPT(std::istream &I) {
     SPIRVDBG(spvdbgs() << "Read word: W = " << W << " V = 0\n");
     return W;
   };
-  SPIRVErrorLog ErrorLog = MI.getErrorLog();
+  SPIRVErrorLog &ErrorLog = MI.getErrorLog();
   SPIRVWord Magic = ReadSPIRVWord(I);
 
   if (!ErrorLog.checkError(!I.eof(), SPIRVEC_InvalidModule,
@@ -2694,6 +2725,14 @@ std::istream &SPIRVModuleImpl::parseSPIRV(std::istream &I) {
   MI.GeneratorVer = Header[2] & 0xFFFF;
   MI.NextId = Header[3];
   MI.InstSchema = static_cast<SPIRVInstructionSchemaKind>(Header[4]);
+
+  if (!SPIRVUseTextFormat) {
+    std::streampos HeaderEnd = I.tellg();
+    I.seekg(0, std::ios::end);
+    MI.InputStreamSize = I.tellg();
+    I.clear();
+    I.seekg(HeaderEnd);
+  }
 
   SPIRVEntry *Scope = nullptr;
   while (true) {

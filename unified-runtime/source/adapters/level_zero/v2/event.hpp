@@ -28,8 +28,9 @@ class event_pool;
 struct event_profiling_data_t {
   event_profiling_data_t(ze_event_handle_t hZeEvent) : hZeEvent(hZeEvent) {}
 
-  void recordStartTimestamp(ur_device_handle_t hDevice);
-  uint64_t getEventStartTimestmap() const;
+  // Cache the device timer resolution/mask and mark the event as
+  // timestamp-recording.
+  void initTimestampRecording(ur_device_handle_t hDevice);
 
   uint64_t getEventEndTimestamp();
   uint64_t *eventEndTimestampAddr();
@@ -43,9 +44,15 @@ struct event_profiling_data_t {
 private:
   ze_event_handle_t hZeEvent;
 
-  uint64_t adjustedEventStartTimestamp = 0;
-  uint64_t recordEventEndTimestamp = 0;
-  uint64_t adjustedEventEndTimestamp = 0;
+  // TODO: drop both alignas once GSD-13449 is fixed in the driver.
+  // On some platforms the device's 8-byte write of the recorded timestamp also
+  // rewrites the rest of the aligned 64-byte block around it, with stale
+  // contents. Host writes to members sharing that block are lost - including
+  // timestampRecorded, which then makes a recorded event report
+  // UR_RESULT_ERROR_PROFILING_INFO_NOT_AVAILABLE. Keep the timestamp in a block
+  // of its own; both alignas are needed for that.
+  alignas(64) uint64_t recordEventEndTimestamp = 0;
+  alignas(64) uint64_t adjustedEventEndTimestamp = 0;
 
   // Timer resolution in nanoseconds (converted from cycles/sec)
   double zeTimerResolution = 0;
@@ -78,8 +85,8 @@ public:
                      v2::event_flags_t flags);
 
   // Set the queue and command that this event is associated with
-  void setQueue(ur_queue_t_ *hQueue);
-  void setCommandType(ur_command_t commandType);
+  void setQueue(ur_queue_t_ *hNewQueue);
+  void setCommandType(ur_command_t newCommandType);
 
   // For batched queues
   // Set the batch that this event is associated with
@@ -127,16 +134,14 @@ public:
   // Get the device associated with this event
   ur_device_handle_t getDevice() const;
 
-  // Record the start timestamp of the event, to be obtained by
-  // urEventGetProfilingInfo. setQueue should be
-  // called before this.
-  void recordStartTimestamp();
+  // Mark this event as recording a GPU-written global timestamp, obtainable via
+  // urEventGetProfilingInfo. setQueue must be called first.
+  void initTimestampRecording();
 
-  // Get pointer to the end timestamp, and ze event handle.
+  // Get pointer to the timestamp storage, and ze event handle.
   // Caller is responsible for signaling the event once the timestamp is ready.
   std::pair<uint64_t *, ze_event_handle_t> getEventEndTimestampAndHandle();
 
-  uint64_t getEventStartTimestmap() const;
   uint64_t getEventEndTimestamp();
 
   ur::RefCount RefCount;

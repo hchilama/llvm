@@ -26,6 +26,7 @@
 #include <sycl/ext/oneapi/matrix/query-types.hpp>
 #include <sycl/info/device.hpp>
 #include <sycl/kernel_bundle.hpp>
+#include <sycl/khr/max_work_group_queries.hpp>
 #include <sycl/platform.hpp>
 
 #include <memory>
@@ -672,6 +673,8 @@ public:
     }
 
     CASE(info::device::execution_capabilities) {
+      // Legacy SYCL 1.2.1 query retained for API/ABI compatibility only.
+      // New internal feature checks should use device::has(aspect::...).
       if (getBackend() != backend::opencl)
         throw exception(make_error_code(errc::invalid),
                         "info::device::execution_capabilities is available for "
@@ -1008,6 +1011,15 @@ public:
       return static_cast<size_t>(
           get_info_impl<UR_DEVICE_INFO_NUM_COMPUTE_UNITS>());
     }
+    CASE(ext::oneapi::info::device::priority_range) {
+      // Devices without priority levels only support the default priority.
+      if (!get_info_impl_nocheck<UR_DEVICE_INFO_QUEUE_PRIORITY_SUPPORT_EXP>()
+               .value_or(false))
+        return std::array<int, 2>{0, 0};
+      return std::array<int, 2>{
+          get_info_impl<UR_DEVICE_INFO_QUEUE_PRIORITY_LOWEST_EXP>(),
+          get_info_impl<UR_DEVICE_INFO_QUEUE_PRIORITY_HIGHEST_EXP>()};
+    }
 
     // ext::intel device traits (defined under sycl/ext/intel/info/device.hpp).
 
@@ -1217,6 +1229,53 @@ public:
                         "ext_intel_max_lanes_per_hw_thread aspect");
       return get_info_impl<UR_DEVICE_INFO_MAX_LANES_PER_HW_THREAD>();
     }
+    CASE(ext::intel::info::device::ip_version) {
+      if (!has(aspect::ext_intel_device_info_ip_version))
+        throw exception(make_error_code(errc::feature_not_supported),
+                        "The device does not have the "
+                        "ext_intel_device_info_ip_version aspect");
+      return get_info_impl<UR_DEVICE_INFO_IP_VERSION>();
+    }
+    CASE(ext::intel::info::device::igca) {
+      if (!has(aspect::ext_intel_igca))
+        throw exception(make_error_code(errc::feature_not_supported),
+                        "The device does not have the ext_intel_igca aspect");
+
+      ur_device_igca_feature_flags_t Flags =
+          get_info_impl<UR_DEVICE_INFO_IGCA_FEATURE_SET>();
+      uint64_t FeatureSets = 0;
+      if (Flags & UR_DEVICE_IGCA_FEATURE_FLAG_RENDER)
+        FeatureSets |= ext::intel::info::igca_feature_set_render;
+      if (Flags & UR_DEVICE_IGCA_FEATURE_FLAG_COMPUTE)
+        FeatureSets |= ext::intel::info::igca_feature_set_compute;
+
+      return ext::intel::info::igca{
+          static_cast<int>(get_info_impl<UR_DEVICE_INFO_IGCA_TARGET>()),
+          FeatureSets};
+    }
+
+    // khr device traits (defined under sycl/khr/...).
+
+    CASE(khr::info::device::max_work_group_range_size) {
+      return get_info_impl<UR_DEVICE_INFO_MAX_WORK_GROUPS>();
+    }
+    CASE(khr::info::device::max_work_group_range<3>) {
+      size_t result[3] = {};
+      getAdapter().call<UrApiKind::urDeviceGetInfo>(
+          getHandleRef(), UR_DEVICE_INFO_MAX_WORK_GROUPS_3D, sizeof(result),
+          &result, nullptr);
+      return range<3>(result[2], result[1], result[0]);
+    }
+    CASE(khr::info::device::max_work_group_range<2>) {
+      range<3> max_3d = get_info<khr::info::device::max_work_group_range<3>,
+                                 DependentFalse>();
+      return range<2>{max_3d[1], max_3d[2]};
+    }
+    CASE(khr::info::device::max_work_group_range<1>) {
+      range<3> max_3d = get_info<khr::info::device::max_work_group_range<3>,
+                                 DependentFalse>();
+      return range<1>{max_3d[2]};
+    }
     else {
       constexpr auto Desc = UrInfoCode<Param>::value;
       return static_cast<typename Param::return_type>(get_info_impl<Desc>());
@@ -1378,6 +1437,13 @@ public:
     }
     CASE(ext_intel_max_lanes_per_hw_thread) {
       return has_info_desc(UR_DEVICE_INFO_MAX_LANES_PER_HW_THREAD);
+    }
+    CASE(ext_intel_device_info_ip_version) {
+      return has_info_desc(UR_DEVICE_INFO_IP_VERSION);
+    }
+    CASE(ext_intel_igca) {
+      return has_info_desc(UR_DEVICE_INFO_IGCA_TARGET) &&
+             has_info_desc(UR_DEVICE_INFO_IGCA_FEATURE_SET);
     }
     CASE(ext_oneapi_srgb) { return get_info<info::device::ext_oneapi_srgb>(); }
     CASE(ext_oneapi_native_assert) {
@@ -1598,8 +1664,8 @@ public:
           .value_or(0);
     }
     CASE(ext_oneapi_atomic16) {
-      // Likely L0 doesn't check it properly. Need to double-check.
-      return has_extension("cl_ext_float_atomics");
+      return get_info_impl_nocheck<UR_DEVICE_INFO_FP16_ATOMIC>().value_or(
+          false);
     }
     CASE(ext_oneapi_virtual_functions) {
       // TODO: move to UR like e.g. aspect::ext_oneapi_virtual_mem
@@ -1706,6 +1772,7 @@ public:
   ur_native_handle_t getNative() const;
 
   bool isRootDevice() const { return MRootDevice == nullptr; }
+  ur_device_handle_t getRootDeviceHandle() const { return MRootDevice; }
 
   bool
   extOneapiArchitectureIs(ext::oneapi::experimental::architecture Arch) const {
@@ -2082,8 +2149,6 @@ public:
            matrix_type::fp32, matrix_type::fp32},
           {16, 16, 32, 0, 0, 0, matrix_type::fp16, matrix_type::fp16,
            matrix_type::fp32, matrix_type::fp32},
-          {16, 16, 16, 0, 0, 0, matrix_type::tf32, matrix_type::tf32,
-           matrix_type::fp32, matrix_type::fp32},
       };
     else if ((architecture::intel_gpu_pvc == DeviceArch) ||
              (architecture::intel_gpu_bmg_g21 == DeviceArch) ||
@@ -2204,6 +2269,44 @@ public:
           {8, 0, 0, 0, 16, 8, matrix_type::tf32, matrix_type::tf32,
            matrix_type::fp32, matrix_type::fp32},
       };
+      // fp8 and fp4_e2m1 are supported starting with Crescent Island.
+      bool SupportsFP8AndFP4 = (architecture::intel_gpu_cri == DeviceArch);
+      if (SupportsFP8AndFP4)
+        pvc_combs.insert(
+            pvc_combs.end(),
+            {
+                {8, 0, 0, 0, 16, 32, matrix_type::fp8_e5m2,
+                 matrix_type::fp8_e5m2, matrix_type::bf16, matrix_type::bf16},
+                {8, 0, 0, 0, 16, 32, matrix_type::fp8_e5m2,
+                 matrix_type::fp8_e4m3, matrix_type::bf16, matrix_type::bf16},
+                {8, 0, 0, 0, 16, 32, matrix_type::fp8_e4m3,
+                 matrix_type::fp8_e5m2, matrix_type::bf16, matrix_type::bf16},
+                {8, 0, 0, 0, 16, 32, matrix_type::fp8_e4m3,
+                 matrix_type::fp8_e4m3, matrix_type::bf16, matrix_type::bf16},
+                {8, 0, 0, 0, 16, 32, matrix_type::fp8_e5m2,
+                 matrix_type::fp8_e5m2, matrix_type::fp32, matrix_type::fp32},
+                {8, 0, 0, 0, 16, 32, matrix_type::fp8_e5m2,
+                 matrix_type::fp8_e4m3, matrix_type::fp32, matrix_type::fp32},
+                {8, 0, 0, 0, 16, 32, matrix_type::fp8_e4m3,
+                 matrix_type::fp8_e5m2, matrix_type::fp32, matrix_type::fp32},
+                {8, 0, 0, 0, 16, 32, matrix_type::fp8_e4m3,
+                 matrix_type::fp8_e4m3, matrix_type::fp32, matrix_type::fp32},
+                // K is 64 for fp4: a DPAS channel is 32 bits wide and the
+                // systolic depth is 8, so a 4 bit type contributes 8 values
+                // per channel.
+                {0, 0, 0, 8, 16, 64, matrix_type::fp4_e2m1,
+                 matrix_type::fp4_e2m1, matrix_type::fp32, matrix_type::fp32},
+                {0, 0, 0, 8, 16, 64, matrix_type::fp4_e2m1,
+                 matrix_type::fp4_e2m1, matrix_type::bf16, matrix_type::bf16},
+                // A B operand is converted to fp4_e2m1 from a 16 bit operand of
+                // the same shape, so the K = 64 B shape has to be declarable
+                // for fp16 and bf16 as well. joint_matrix_mad itself is not
+                // available for a 16 bit type at this K.
+                {0, 0, 0, 8, 16, 64, matrix_type::fp16, matrix_type::fp16,
+                 matrix_type::fp32, matrix_type::fp32},
+                {0, 0, 0, 8, 16, 64, matrix_type::bf16, matrix_type::bf16,
+                 matrix_type::fp32, matrix_type::fp32},
+            });
       return pvc_combs;
     } else if ((architecture::intel_gpu_dg2_g10 == DeviceArch) ||
                (architecture::intel_gpu_dg2_g11 == DeviceArch) ||
@@ -2234,6 +2337,31 @@ public:
           {0, 0, 0, 32, 32, 8, matrix_type::sint8, matrix_type::sint8,
            matrix_type::sint32, matrix_type::sint32},
           {0, 0, 0, 16, 16, 16, matrix_type::sint8, matrix_type::sint8,
+           matrix_type::sint32, matrix_type::sint32},
+          {0, 0, 0, 32, 32, 8, matrix_type::bf16, matrix_type::bf16,
+           matrix_type::fp32, matrix_type::fp32},
+          {0, 0, 0, 16, 16, 16, matrix_type::bf16, matrix_type::bf16,
+           matrix_type::fp32, matrix_type::fp32},
+          {0, 0, 0, 16, 16, 4, matrix_type::fp64, matrix_type::fp64,
+           matrix_type::fp64, matrix_type::fp64},
+      };
+    // gfx942 is production CDNA3. gfx940 and gfx941 are the pre-release MI300A
+    // and MI300X revisions and report the same combinations.
+    else if ((architecture::amd_gpu_gfx940 == DeviceArch) ||
+             (architecture::amd_gpu_gfx941 == DeviceArch) ||
+             (architecture::amd_gpu_gfx942 == DeviceArch))
+      return {
+          {0, 0, 0, 32, 32, 8, matrix_type::fp16, matrix_type::fp16,
+           matrix_type::fp32, matrix_type::fp32},
+          {0, 0, 0, 16, 16, 16, matrix_type::fp16, matrix_type::fp16,
+           matrix_type::fp32, matrix_type::fp32},
+          {0, 0, 0, 32, 32, 2, matrix_type::fp32, matrix_type::fp32,
+           matrix_type::fp32, matrix_type::fp32},
+          {0, 0, 0, 16, 16, 4, matrix_type::fp32, matrix_type::fp32,
+           matrix_type::fp32, matrix_type::fp32},
+          {0, 0, 0, 32, 32, 16, matrix_type::sint8, matrix_type::sint8,
+           matrix_type::sint32, matrix_type::sint32},
+          {0, 0, 0, 16, 16, 32, matrix_type::sint8, matrix_type::sint8,
            matrix_type::sint32, matrix_type::sint32},
           {0, 0, 0, 32, 32, 8, matrix_type::bf16, matrix_type::bf16,
            matrix_type::fp32, matrix_type::fp32},
@@ -2433,7 +2561,7 @@ private:
           aspect::ext_intel_xe_clusters_per_region,
           aspect::ext_intel_xe_cores_per_cluster,
           aspect::ext_intel_eus_per_xe_core,
-          aspect::ext_intel_max_lanes_per_hw_thread>>
+          aspect::ext_intel_max_lanes_per_hw_thread, aspect::ext_intel_igca>>
       MCache;
 
   const size_t MIndexWithinPlatform = 0;

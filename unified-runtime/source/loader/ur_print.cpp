@@ -291,6 +291,15 @@ urPrintDeviceThrottleReasonsFlags(enum ur_device_throttle_reasons_flag_t value,
   return str_copy(&ss, buffer, buff_size, out_size);
 }
 
+ur_result_t
+urPrintDeviceIgcaFeatureFlags(enum ur_device_igca_feature_flag_t value,
+                              char *buffer, const size_t buff_size,
+                              size_t *out_size) {
+  std::stringstream ss;
+  ss << value;
+  return str_copy(&ss, buffer, buff_size, out_size);
+}
+
 ur_result_t urPrintKernelLaunchPropertiesFlags(
     enum ur_kernel_launch_properties_flag_t value, char *buffer,
     const size_t buff_size, size_t *out_size) {
@@ -408,6 +417,15 @@ ur_result_t urPrintBufferChannelProperties(
 ur_result_t urPrintBufferAllocLocationProperties(
     const struct ur_buffer_alloc_location_properties_t params, char *buffer,
     const size_t buff_size, size_t *out_size) {
+  std::stringstream ss;
+  ss << params;
+  return str_copy(&ss, buffer, buff_size, out_size);
+}
+
+ur_result_t
+urPrintMemAllocProperties(const struct ur_mem_alloc_properties_t params,
+                          char *buffer, const size_t buff_size,
+                          size_t *out_size) {
   std::stringstream ss;
   ss << params;
   return str_copy(&ss, buffer, buff_size, out_size);
@@ -1120,11 +1138,71 @@ urPrintExpImageCopyRegion(const struct ur_exp_image_copy_region_t params,
   return str_copy(&ss, buffer, buff_size, out_size);
 }
 
+ur_result_t
+urPrintExpImageUserPitchDesc(const struct ur_exp_image_user_pitch_desc_t params,
+                             char *buffer, const size_t buff_size,
+                             size_t *out_size) {
+  std::stringstream ss;
+  ss << params;
+  return str_copy(&ss, buffer, buff_size, out_size);
+}
+
 ur_result_t urPrintExpProgramFlags(enum ur_exp_program_flag_t value,
                                    char *buffer, const size_t buff_size,
                                    size_t *out_size) {
   std::stringstream ss;
   ss << value;
+  return str_copy(&ss, buffer, buff_size, out_size);
+}
+
+ur_result_t urPrintExpQueuePriorityProperties(
+    const struct ur_exp_queue_priority_properties_t params, char *buffer,
+    const size_t buff_size, size_t *out_size) {
+  std::stringstream ss;
+  ss << params;
+  return str_copy(&ss, buffer, buff_size, out_size);
+}
+
+ur_result_t
+urPrintExpAddressRangeExportType(enum ur_exp_address_range_export_type_t value,
+                                 char *buffer, const size_t buff_size,
+                                 size_t *out_size) {
+  std::stringstream ss;
+  ss << value;
+  return str_copy(&ss, buffer, buff_size, out_size);
+}
+
+ur_result_t urPrintExpAddressRangeExportTypeFlags(
+    enum ur_exp_address_range_export_type_flag_t value, char *buffer,
+    const size_t buff_size, size_t *out_size) {
+  std::stringstream ss;
+  ss << value;
+  return str_copy(&ss, buffer, buff_size, out_size);
+}
+
+ur_result_t
+urPrintExpAddressRangeHandleFlags(enum ur_exp_address_range_handle_flag_t value,
+                                  char *buffer, const size_t buff_size,
+                                  size_t *out_size) {
+  std::stringstream ss;
+  ss << value;
+  return str_copy(&ss, buffer, buff_size, out_size);
+}
+
+ur_result_t urPrintExpAddressRangeHandleProperties(
+    const struct ur_exp_address_range_handle_properties_t params, char *buffer,
+    const size_t buff_size, size_t *out_size) {
+  std::stringstream ss;
+  ss << params;
+  return str_copy(&ss, buffer, buff_size, out_size);
+}
+
+ur_result_t
+urPrintExpAddressRangeExport(const struct ur_exp_address_range_export_t params,
+                             char *buffer, const size_t buff_size,
+                             size_t *out_size) {
+  std::stringstream ss;
+  ss << params;
   return str_copy(&ss, buffer, buff_size, out_size);
 }
 
@@ -1275,6 +1353,24 @@ ur_result_t urPrintExpEventFlags(enum ur_exp_event_flag_t value, char *buffer,
 ur_result_t urPrintExpEventDesc(const struct ur_exp_event_desc_t params,
                                 char *buffer, const size_t buff_size,
                                 size_t *out_size) {
+  std::stringstream ss;
+  ss << params;
+  return str_copy(&ss, buffer, buff_size, out_size);
+}
+
+ur_result_t
+urPrintExpEventSyncModeFlags(enum ur_exp_event_sync_mode_flag_t value,
+                             char *buffer, const size_t buff_size,
+                             size_t *out_size) {
+  std::stringstream ss;
+  ss << value;
+  return str_copy(&ss, buffer, buff_size, out_size);
+}
+
+ur_result_t
+urPrintExpEventSyncModeDesc(const struct ur_exp_event_sync_mode_desc_t params,
+                            char *buffer, const size_t buff_size,
+                            size_t *out_size) {
   std::stringstream ss;
   ss << params;
   return str_copy(&ss, buffer, buff_size, out_size);
@@ -3150,6 +3246,14 @@ ur_result_t urPrintUsmPoolTrimToExpParams(
 ur_result_t urPrintUsmPitchedAllocExpParams(
     const struct ur_usm_pitched_alloc_exp_params_t *params, char *buffer,
     const size_t buff_size, size_t *out_size) {
+  std::stringstream ss;
+  ss << params;
+  return str_copy(&ss, buffer, buff_size, out_size);
+}
+
+ur_result_t urPrintUsmGetHandleForAddressRangeExpParams(
+    const struct ur_usm_get_handle_for_address_range_exp_params_t *params,
+    char *buffer, const size_t buff_size, size_t *out_size) {
   std::stringstream ss;
   ss << params;
   return str_copy(&ss, buffer, buff_size, out_size);

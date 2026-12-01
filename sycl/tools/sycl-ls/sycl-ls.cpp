@@ -16,15 +16,26 @@
 // In verbose mode it also prints, which devices would be chosen by various SYCL
 // device selectors.
 //
+// Independently, debug mode (enabled with --debug[=<backends>]) prints
+// diagnostic information to help find out why expected platforms or devices
+// are missing: it checks render group permissions and enables UR adapter
+// loading logs through SYCL_UR_TRACE. The diagnostics can be restricted to a
+// comma-separated list of backends, '--debug' alone is equivalent to
+// '--debug=all'.
+//
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef __linux__
@@ -47,8 +58,115 @@
 using namespace sycl;
 using namespace std::literals;
 
+namespace {
+
+namespace syclex = sycl::ext::oneapi::experimental;
+
+struct ArchitectureNameEntry {
+  syclex::architecture Arch;
+  std::string_view Name;
+};
+
+bool isNumericIntelGpuAlias(std::string_view Name) {
+  constexpr std::string_view Prefix = "intel_gpu_";
+  return Name.size() > Prefix.size() &&
+         Name.compare(0, Prefix.size(), Prefix) == 0 &&
+         std::isdigit(static_cast<unsigned char>(Name[Prefix.size()]));
+}
+
+std::string getCanonicalArchitectureName(syclex::architecture Arch) {
+  switch (Arch) {
+#define __SYCL_ARCHITECTURE(ARCH, VAL)                                         \
+  case syclex::architecture::ARCH:                                             \
+    return #ARCH;
+#define __SYCL_ARCHITECTURE_ALIAS(ARCH, VAL)
+#include <sycl/ext/oneapi/experimental/device_architecture.def>
+#undef __SYCL_ARCHITECTURE
+#undef __SYCL_ARCHITECTURE_ALIAS
+  }
+  return "unknown";
+}
+
+std::string getGPUFamily(syclex::architecture Arch) {
+  static constexpr ArchitectureNameEntry ArchitectureNames[] = {
+#define __SYCL_ARCHITECTURE(ARCH, VAL) {syclex::architecture::ARCH, #ARCH},
+#define __SYCL_ARCHITECTURE_ALIAS(ARCH, VAL) {syclex::architecture::VAL, #ARCH},
+#include <sycl/ext/oneapi/experimental/device_architecture.def>
+#undef __SYCL_ARCHITECTURE
+#undef __SYCL_ARCHITECTURE_ALIAS
+  };
+
+  std::string Result;
+  for (const auto &Entry : ArchitectureNames) {
+    if (Entry.Arch != Arch || isNumericIntelGpuAlias(Entry.Name))
+      continue;
+    if (!Result.empty())
+      Result += " / ";
+    Result += Entry.Name;
+  }
+
+  return Result.empty() ? "unknown" : Result;
+}
+
+} // namespace
+
 // Controls verbose output vs. concise.
 bool verbose;
+
+// Controls diagnostic for missing devices or platforms.
+bool debug;
+
+// Backends for which diagnostics are enabled when debug is set.
+std::set<backend> DebugBackends;
+
+// Per-backend debugging information.
+struct DebugBackendInfo {
+  // Name used on the command line.
+  std::string_view Name;
+  backend Backend;
+  // UR adapter logger environment variable. Keep in sync with the adapter
+  // loggers enabled by SYCL_UR_TRACE in sycl/source/detail/ur.cpp.
+  const char *UrLogger;
+};
+
+static constexpr DebugBackendInfo DebugBackendInfos[] = {
+    {"opencl", backend::opencl, "UR_LOG_OPENCL"},
+    {"cuda", backend::ext_oneapi_cuda, "UR_LOG_CUDA"},
+    {"hip", backend::ext_oneapi_hip, "UR_LOG_HIP"},
+    {"level_zero", backend::ext_oneapi_level_zero, "UR_LOG_LEVEL_ZERO"},
+    {"native_cpu", backend::ext_oneapi_native_cpu, "UR_LOG_NATIVE_CPU"},
+    {"offload", backend::ext_oneapi_offload, "UR_LOG_OFFLOAD"},
+};
+
+static bool isDebugEnabled(backend Backend) {
+  return DebugBackends.count(Backend) != 0;
+}
+
+// Parse a comma-separated list of backends passed to --debug=.
+// Returns false if the list contains an unknown backend.
+static bool parseDebugBackends(std::string_view List) {
+  while (true) {
+    size_t Pos = List.find(',');
+    std::string_view Name = List.substr(0, Pos);
+    if (Name == "all") {
+      for (const auto &Info : DebugBackendInfos)
+        DebugBackends.insert(Info.Backend);
+    } else {
+      auto It = std::find_if(
+          std::begin(DebugBackendInfos), std::end(DebugBackendInfos),
+          [&](const DebugBackendInfo &Info) { return Info.Name == Name; });
+      if (It == std::end(DebugBackendInfos)) {
+        std::cerr << "ERROR: Unknown backend '" << Name
+                  << "' passed to --debug." << std::endl;
+        return false;
+      }
+      DebugBackends.insert(It->Backend);
+    }
+    if (Pos == std::string_view::npos)
+      return true;
+    List.remove_prefix(Pos + 1);
+  }
+}
 
 // Controls whether to discard filter environment variables or not.
 bool DiscardFilters;
@@ -57,12 +175,12 @@ bool DiscardFilters;
 std::vector<std::string> FilterEnvVars;
 
 // Trivial custom selector that selects a device of the given type.
-class custom_selector : public device_selector {
+class custom_selector {
   info::device_type MType;
 
 public:
   custom_selector(info::device_type Type) : MType(Type) {}
-  int operator()(const device &Dev) const override {
+  int operator()(const device &Dev) const {
     return Dev.get_info<info::device::device_type>() == MType ? 1 : -1;
   }
 };
@@ -83,19 +201,9 @@ std::string getDeviceTypeName(const device &Device) {
   }
 }
 
-const char *getArchName(const device &Device) {
-  namespace syclex = sycl::ext::oneapi::experimental;
-  auto arch = Device.get_info<syclex::info::device::architecture>();
-  switch (arch) {
-#define __SYCL_ARCHITECTURE(ARCH, VAL)                                         \
-  case syclex::architecture::ARCH:                                             \
-    return #ARCH;
-#define __SYCL_ARCHITECTURE_ALIAS(ARCH, VAL)
-#include <sycl/ext/oneapi/experimental/device_architecture.def>
-#undef __SYCL_ARCHITECTURE
-#undef __SYCL_ARCHITECTURE_ALIAS
-  }
-  return "unknown";
+std::string getArchName(const device &Device) {
+  auto Arch = Device.get_info<syclex::info::device::architecture>();
+  return getCanonicalArchitectureName(Arch);
 }
 
 template <typename RangeTy, typename ElemTy>
@@ -162,7 +270,8 @@ static void printDeviceInfo(const device &Device, bool Verbose,
   auto DeviceDriverVersion = Device.get_info<info::device::driver_version>();
 
   if (Verbose) {
-    std::cout << Prepend << "Type              : " << getDeviceTypeName(Device)
+    std::string DeviceTypeName = getDeviceTypeName(Device);
+    std::cout << Prepend << "Type              : " << DeviceTypeName
               << std::endl;
     std::cout << Prepend << "Version           : " << DeviceVersion
               << std::endl;
@@ -208,16 +317,20 @@ static void printDeviceInfo(const device &Device, bool Verbose,
     for (auto size : sg_sizes)
       std::cout << " " << size;
     std::cout << std::endl;
-    std::cout << Prepend << "Architecture: " << getArchName(Device)
-              << std::endl;
+    auto Arch = Device.get_info<syclex::info::device::architecture>();
+    auto CanonicalArch = getCanonicalArchitectureName(Arch);
+    std::cout << Prepend << "Architecture: " << CanonicalArch << std::endl;
+    if (DeviceTypeName == "gpu")
+      std::cout << Prepend << "GPU Family: " << getGPUFamily(Arch) << std::endl;
   } else {
     std::cout << Prepend << ", " << DeviceName << " " << DeviceVersion << " ["
               << DeviceDriverVersion << "]" << std::endl;
   }
 }
 
-static void printSelectorChoice(const device_selector &Selector,
-                                const std::string &Prepend) {
+static void
+printSelectorChoice(const std::function<int(const device &)> &Selector,
+                    const std::string &Prepend) {
   try {
     const auto &Device = device(Selector);
     std::string DeviceTypeName = getDeviceTypeName(Device);
@@ -235,7 +348,8 @@ static void printSelectorChoice(const device_selector &Selector,
 }
 
 static int printUsageAndExit() {
-  std::cout << "Usage: sycl-ls [--verbose] [--ignore-device-selectors]"
+  std::cout << "Usage: sycl-ls [--verbose] [--debug[=<backends>]] "
+               "[--ignore-device-selectors]"
             << std::endl;
   std::cout << "This program lists all devices and backends discovered by SYCL."
             << std::endl;
@@ -244,6 +358,13 @@ static int printUsageAndExit() {
       << "\t --verbose " << "\t Verbosely prints all the discovered platforms. "
       << "It also lists the device chosen by various SYCL device selectors."
       << std::endl;
+  std::cout << "\t --debug[=<backends>] "
+            << "\t Prints diagnostic information when loading devices and "
+            << "platforms. <backends> is a comma-separated list of backends to "
+            << "diagnose, among: ";
+  for (const auto &Info : DebugBackendInfos)
+    std::cout << Info.Name << ", ";
+  std::cout << "all. Defaults to all." << std::endl;
   std::cout
       << "\t --ignore-device-selectors "
       << "\t Lists all platforms available on the system irrespective "
@@ -379,6 +500,7 @@ static void checkRenderGroupPermission() {
 int main(int argc, char **argv) {
   if (argc == 1) {
     verbose = false;
+    debug = false;
     DiscardFilters = false;
   } else {
     // Parse CLI options.
@@ -387,12 +509,22 @@ int main(int argc, char **argv) {
         verbose = true;
       else if (argv[i] == "--ignore-device-selectors"sv)
         DiscardFilters = true;
-      else
+      else if (argv[i] == "--debug"sv) {
+        parseDebugBackends("all");
+        debug = true;
+      } else if (std::string_view(argv[i]).substr(0, 8) == "--debug="sv) {
+        if (!parseDebugBackends(std::string_view(argv[i]).substr(8)))
+          return printUsageAndExit();
+        debug = true;
+      } else
         return printUsageAndExit();
     }
   }
 
-  if (verbose)
+  // Render nodes are used by the Level Zero, OpenCL and HIP GPU drivers.
+  if (isDebugEnabled(backend::ext_oneapi_level_zero) ||
+      isDebugEnabled(backend::opencl) ||
+      isDebugEnabled(backend::ext_oneapi_hip))
     checkRenderGroupPermission();
 
   bool SuppressNumberPrinting = false;
@@ -415,20 +547,30 @@ int main(int argc, char **argv) {
     if (DiscardFilters && FilterEnvVars.size())
       unsetFilterEnvVars();
 
-    // In verbose mode, if UR logging has not already been enabled by the user,
-    // enable the printing of any errors related to adapter loading.
-    const char *ur_log_loader_var = std::getenv("UR_LOG_LOADER");
-    if (verbose && ur_log_loader_var == nullptr)
-      setenv("UR_LOG_LOADER", "level:info;output:stderr", 1);
+    // In debug mode, enable basic UR tracing, which logs adapter loading and
+    // platform discovery. The runtime does not override adapter loggers set by
+    // the user, so silence those of the backends that were not selected.
+    if (debug) {
+      const char *TraceVar = std::getenv("SYCL_UR_TRACE");
+      int TraceLevel = TraceVar ? std::atoi(TraceVar) : 0;
+      setenv("SYCL_UR_TRACE", std::to_string(TraceLevel | 1).c_str(), 1);
+      for (const auto &Info : DebugBackendInfos)
+        if (!isDebugEnabled(Info.Backend) && !std::getenv(Info.UrLogger))
+          setenv(Info.UrLogger, "level:quiet", 1);
+      // Also enable the Level Zero loader's own trace, which reports issues
+      // with loading the Level Zero drivers.
+      if (isDebugEnabled(backend::ext_oneapi_level_zero) &&
+          !std::getenv("ZE_ENABLE_LOADER_DEBUG_TRACE"))
+        setenv("ZE_ENABLE_LOADER_DEBUG_TRACE", "1", 1);
+    }
 
     const auto &Platforms = platform::get_platforms();
 
-    if (verbose && ur_log_loader_var == nullptr) {
-      unsetenv("UR_LOG_LOADER");
-    } else if (Platforms.size() == 0) {
-      std::cout
-          << "No platforms found - run with '--verbose' to get more details."
-          << std::endl;
+    if (Platforms.size() == 0) {
+      std::cout << "No platforms found";
+      if (!debug)
+        std::cout << " - run with '--debug' to get more details";
+      std::cout << "." << std::endl;
     }
 
     // Keep track of the number of devices per backend
@@ -486,27 +628,35 @@ int main(int argc, char **argv) {
           printDeviceInfo(Device, true, "        ");
         }
       }
-    } else {
+    }
+
+    if (!verbose) {
       return EXIT_SUCCESS;
     }
 
     // Print the selectors choice in one-line always
     verbose = false;
 
-    // Print built-in device selectors choice
-    printSelectorChoice(default_selector(), "default_selector()      : ");
-    printSelectorChoice(accelerator_selector(), "accelerator_selector()  : ");
-    printSelectorChoice(cpu_selector(), "cpu_selector()          : ");
-    printSelectorChoice(gpu_selector(), "gpu_selector()          : ");
+    if (Platforms.size() > 0) {
+      // Print built-in device selectors choice
+      printSelectorChoice(default_selector_v, "default_selector_v      : ");
+      printSelectorChoice(accelerator_selector_v, "accelerator_selector_v  : ");
+      printSelectorChoice(cpu_selector_v, "cpu_selector_v          : ");
+      printSelectorChoice(gpu_selector_v, "gpu_selector_v          : ");
 
-    // Print trivial custom selectors choice
-    printSelectorChoice(custom_selector(info::device_type::gpu),
-                        "custom_selector(gpu)    : ");
-    printSelectorChoice(custom_selector(info::device_type::cpu),
-                        "custom_selector(cpu)    : ");
-    printSelectorChoice(custom_selector(info::device_type::accelerator),
-                        "custom_selector(acc)    : ");
+      // Print trivial custom selectors choice
+      printSelectorChoice(custom_selector(info::device_type::gpu),
+                          "custom_selector(gpu)    : ");
+      printSelectorChoice(custom_selector(info::device_type::cpu),
+                          "custom_selector(cpu)    : ");
+      printSelectorChoice(custom_selector(info::device_type::accelerator),
+                          "custom_selector(acc)    : ");
 
+      if (!debug)
+        std::cout << "\nRun with '--debug' to get more details if more "
+                     "devices/platforms are expected."
+                  << std::endl;
+    }
   } catch (sycl::exception &e) {
     std::cerr << "SYCL Exception encountered: " << e.what() << std::endl
               << std::endl;

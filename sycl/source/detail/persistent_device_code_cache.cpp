@@ -11,11 +11,15 @@
 #include <detail/persistent_device_code_cache.hpp>
 #include <detail/program_manager/program_manager.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <optional>
+#include <string_view>
+#include <utility>
 
 #if defined(__SYCL_RT_OS_POSIX_SUPPORT)
 #include <unistd.h>
@@ -98,13 +102,30 @@ bool PersistentDeviceCodeCache::areImagesCacheable(
 
 static std::vector<const RTDeviceBinaryImage *>
 getSortedImages(const std::vector<const RTDeviceBinaryImage *> &Imgs) {
+  // Orders an image by the name of its first offload entry - all entry names
+  // are unique among these images, so the first one is enough to tell them
+  // apart. Images with no named entries are legal (e.g. images which only
+  // provide virtual functions, device library images or images coming from a
+  // SYCLBIN file); they sort after the named ones, by their device code, which
+  // is the only thing left to distinguish them by.
+  auto GetSortKey = [](const RTDeviceBinaryImage *Img) {
+    const sycl_device_binary_struct &RawImg = Img->getRawData();
+    if (RawImg.EntriesBegin && RawImg.EntriesBegin != RawImg.EntriesEnd)
+      if (const char *Name = RawImg.EntriesBegin->GetName())
+        return std::pair{false, std::string_view{Name}};
+    if (!RawImg.BinaryStart)
+      return std::pair{true, std::string_view{}};
+    return std::pair{
+        true, std::string_view{
+                  reinterpret_cast<const char *>(RawImg.BinaryStart),
+                  static_cast<size_t>(RawImg.BinaryEnd - RawImg.BinaryStart)}};
+  };
+
   std::vector<const RTDeviceBinaryImage *> SortedImgs = Imgs;
   std::sort(SortedImgs.begin(), SortedImgs.end(),
-            [](const RTDeviceBinaryImage *A, const RTDeviceBinaryImage *B) {
-              // All entry names are unique among these images, so comparing the
-              // first ones is enough.
-              return std::strcmp(A->getRawData().EntriesBegin->GetName(),
-                                 B->getRawData().EntriesBegin->GetName()) < 0;
+            [&GetSortKey](const RTDeviceBinaryImage *A,
+                          const RTDeviceBinaryImage *B) {
+              return GetSortKey(A) < GetSortKey(B);
             });
   return SortedImgs;
 }
@@ -161,14 +182,17 @@ getProgramBinaryData(const ur_program_handle_t &NativePrg,
   std::vector<std::vector<char>> Result(Devices.size());
   auto ResultIt = Result.begin();
   for (device_impl &Device : Devices) {
-    auto DeviceIt = std::find_if(URDevices.begin(), URDevices.end(),
-                                 [&Device](const ur_device_handle_t &URDevice) {
-                                   return URDevice == Device.getHandleRef();
-                                 });
-    assert(DeviceIt != URDevices.end() &&
-           "Device is not associated with the program");
-    auto URDeviceIndex = std::distance(URDevices.begin(), DeviceIt);
-    *ResultIt = std::move(Binaries[URDeviceIndex]);
+    auto Find = [&URDevices](ur_device_handle_t Handle) {
+      return std::find(URDevices.begin(), URDevices.end(), Handle);
+    };
+    auto DeviceIt = Find(Device.getHandleRef());
+    // A sub-device built in a root-device context: the program lists the root.
+    if (DeviceIt == URDevices.end() && !Device.isRootDevice())
+      DeviceIt = Find(Device.getRootDeviceHandle());
+    // Leave the entry empty rather than index past Binaries.
+    if (DeviceIt != URDevices.end())
+      *ResultIt =
+          std::move(Binaries[std::distance(URDevices.begin(), DeviceIt)]);
     ++ResultIt;
   }
 
@@ -178,7 +202,8 @@ getProgramBinaryData(const ur_program_handle_t &NativePrg,
 }
 
 // Save the current time in a file.
-void PersistentDeviceCodeCache::saveCurrentTimeInAFile(std::string FileName) {
+void PersistentDeviceCodeCache::saveCurrentTimeInAFile(
+    const std::string &FileName) {
   // Lock the file to prevent concurrent writes.
   LockCacheItem Lock{FileName};
   if (Lock.isOwned()) {
@@ -274,7 +299,7 @@ void PersistentDeviceCodeCache::evictItemsFromCache(
   // modification time.
   std::vector<std::pair<uint64_t, std::string>> FilesWithAccessTime;
 
-  auto CollectFileAccessTime = [&FilesWithAccessTime](const std::string File) {
+  auto CollectFileAccessTime = [&FilesWithAccessTime](const std::string &File) {
     if (File.find(CacheEntryAccessTimeSuffix) != std::string::npos) {
       std::ifstream FileStream{File};
       uint64_t AccessTime;

@@ -285,9 +285,14 @@ private:
 
   llvm::DenseSet<const FunctionDecl *> FreeFunctionDeclarations;
 
+  // The integration header file, once looked up.
+  std::optional<OptionalFileEntryRef> IntegrationHeaderFile;
+
   // A map that keeps track of all structs encountered with
   // special types inside. Relevant for free function kernels only.
   llvm::DenseSet<const RecordDecl *> StructsWithSpecialTypes;
+
+  llvm::DenseSet<CanonicalDeclPtr<const TagDecl>> DeepTypeCheckedRecords;
 
 public:
   SemaSYCL(Sema &S);
@@ -319,9 +324,7 @@ public:
       DeviceDiagnosticReason Reason = DeviceDiagnosticReason::Sycl |
                                       DeviceDiagnosticReason::Esimd);
 
-  void deepTypeCheckForDevice(SourceLocation UsedAt,
-                              llvm::DenseSet<QualType> Visited,
-                              ValueDecl *DeclToCheck);
+  void deepTypeCheckForDevice(SourceLocation UsedAt, ValueDecl *DeclToCheck);
 
   const KernelFDPairs &getKernelFDPairs() { return SyclKernelsToOpenCLKernels; }
 
@@ -391,6 +394,16 @@ public:
   void ProcessFreeFunction(FunctionDecl *FD);
   void finalizeFreeFunctionKernels();
 
+  /// Check a call to __builtin_sycl_resolve_kernel_function, whose argument is
+  /// a call to a SYCL free function kernel, and build a pointer to the selected
+  /// kernel.
+  ExprResult BuildSYCLResolveKernelFunctionCall(CallExpr *TheCall);
+  /// Whether \p D is the forward declaration in the integration header.
+  bool isInIntegrationHeader(const Decl *D);
+  /// Whether \p D is a declaration in the application's code that ordinary
+  /// name lookup can find.
+  bool isVisibleApplicationDecl(const Decl *D);
+
   /// Get the number of fields or captures within the parsed type.
   ExprResult ActOnSYCLBuiltinNumFieldsExpr(ParsedType PT);
   ExprResult BuildSYCLBuiltinNumFieldsExpr(SourceLocation Loc,
@@ -427,9 +440,13 @@ public:
   /// Tells whether given variable is a SYCL explicit SIMD extension's "private
   /// global" variable - global variable in the private address space.
   bool isSYCLEsimdPrivateGlobal(VarDecl *VDecl) {
+    // The ESIMD headers spell the private address space with
+    // `__attribute__((opencl_private))`, which is not mapped onto
+    // LangAS::sycl_private, so both spellings have to be accepted here.
+    LangAS AS = VDecl->getType().getAddressSpace();
     return getLangOpts().SYCLIsDevice && VDecl->hasAttr<SYCLSimdAttr>() &&
            VDecl->hasGlobalStorage() &&
-           (VDecl->getType().getAddressSpace() == LangAS::sycl_private);
+           (AS == LangAS::sycl_private || AS == LangAS::opencl_private);
   }
 
   template <typename AttrTy>
@@ -538,6 +555,21 @@ public:
 
   static OffloadArch getOffloadArch(const TargetInfo &TI);
   static bool hasDependentExpr(Expr **Exprs, const size_t ExprsSize);
+
+  /// Returns true if \p D carries an 'add_ir_attributes_function' attribute
+  /// which contains \p Attr as one of the attribute names. Returns false if the
+  /// attribute arguments are still dependent, i.e. if the check cannot be
+  /// performed yet.
+  static bool hasSYCLAddIRAttributesFunctionAttr(const Decl *D, StringRef Attr);
+
+  /// Returns true if \p RD or any of its base classes declares a virtual member
+  /// function annotated with the SYCL 'indirectly_callable' compile-time
+  /// property, i.e. a virtual function which is meant to be callable from
+  /// device code. Base classes have to be taken into account because a derived
+  /// class does not have to override (nor annotate) an inherited virtual
+  /// function for its vtable to still refer to the annotated base class
+  /// version of it.
+  static bool hasSYCLIndirectlyCallableVirtualMethod(const CXXRecordDecl *RD);
 
   /// Emit a diagnostic about the given attribute having a deprecated name, and
   /// also emit a fixit hint to generate the new attribute name.

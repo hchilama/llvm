@@ -6,6 +6,7 @@
 #ifndef UR_SINKS_HPP
 #define UR_SINKS_HPP 1
 
+#include <atomic>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -19,7 +20,7 @@
 
 namespace logger {
 
-inline bool isTearDowned = false;
+inline std::atomic<bool> isTearDowned = false;
 
 class Sink {
 public:
@@ -48,7 +49,7 @@ public:
     // the UR adapter.
     // TODO: Change adapters to use a common sink class in the loader instead of
     // using thier own sink class that inherit from logger::Sink.
-    if (isTearDowned) {
+    if (isTearDowned.load(std::memory_order_acquire)) {
       std::cerr << message;
     } else {
       print(level, message);
@@ -57,6 +58,11 @@ public:
 
   void setFileLine(bool fileline) { add_fileline = fileline; }
   void setFlushLevel(ur_logger_level_t level) { this->flush_level = level; }
+
+  const std::string &getLoggerName() const { return logger_name; }
+  bool getSkipPrefix() const { return skip_prefix; }
+  bool getSkipLinebreak() const { return skip_linebreak; }
+  bool getFileLine() const { return add_fileline; }
 
   virtual ~Sink() = default;
 
@@ -186,7 +192,7 @@ public:
     this->flush_level = flush_lvl;
   }
 
-  ~StderrSink() { logger::isTearDowned = true; }
+  ~StderrSink() { logger::isTearDowned.store(true, std::memory_order_release); }
 };
 
 class FileSink : public Sink {
@@ -248,8 +254,8 @@ private:
   }
 };
 
-inline std::unique_ptr<Sink> sink_from_str(std::string logger_name,
-                                           std::string name,
+inline std::unique_ptr<Sink> sink_from_str(const std::string &logger_name,
+                                           const std::string &name,
                                            filesystem::path file_path = "",
                                            bool skip_prefix = false,
                                            bool skip_linebreak = false) {

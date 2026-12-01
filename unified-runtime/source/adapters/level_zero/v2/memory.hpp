@@ -99,6 +99,14 @@ struct host_allocation_desc_t {
   ur_map_flags_t flags;
 };
 
+using event_unique_ptr_t =
+    std::unique_ptr<ur_event_handle_t_, void (*)(ur_event_handle_t)>;
+
+struct staging_allocation_t {
+  usm_unique_ptr_t allocation;
+  event_unique_ptr_t event;
+};
+
 // Manages memory buffer for integrated GPU.
 // For integrated devices the buffer has been allocated in host memory
 // and can be accessed by the device without copying.
@@ -133,11 +141,12 @@ private:
 // Manages memory buffer for discrete GPU.
 // Memory is allocated on the device and migrated/copies if necessary.
 struct ur_discrete_buffer_handle_t : ur_mem_buffer_t {
-  // If hostPtr is not null, the buffer is allocated immediately on the
-  // first device in the context. Otherwise, the buffer is allocated on
-  // firt getDevicePtr call.
+  // If hostPtr or hAllocDevice is not null, the buffer is allocated
+  // immediately on hAllocDevice (or the first device in the context).
+  // Otherwise, the buffer is allocated on first getDevicePtr call.
   ur_discrete_buffer_handle_t(ur_context_handle_t hContext, void *hostPtr,
-                              size_t size, device_access_mode_t accessMode);
+                              size_t size, device_access_mode_t accessMode,
+                              ur_device_handle_t hAllocDevice = nullptr);
   ~ur_discrete_buffer_handle_t();
 
   // Create buffer on top of existing device memory.
@@ -172,11 +181,17 @@ private:
   usm_unique_ptr_t mapToPtr;
 
   std::vector<host_allocation_desc_t> hostAllocations;
+  std::vector<staging_allocation_t> stagingAllocations;
 
   void *getActiveDeviceAlloc(size_t offset = 0);
   void *allocateOnDevice(ur_device_handle_t hDevice, size_t size);
   ur_result_t migrateBufferTo(ur_device_handle_t hDevice, void *src,
                               size_t size);
+
+  void *asyncMigrateDeviceAllocThroughHost(ur_device_handle_t hDevice,
+                                           size_t offset,
+                                           ze_command_list_handle_t cmdList,
+                                           wait_list_view &waitListView);
 };
 
 struct ur_shared_buffer_handle_t : ur_mem_buffer_t {
@@ -202,10 +217,10 @@ struct ur_mem_sub_buffer_t : ur_mem_buffer_t {
                       device_access_mode_t accessMode);
   ~ur_mem_sub_buffer_t();
 
-  void *getDevicePtr(ur_device_handle_t, device_access_mode_t, size_t offset,
+  void *getDevicePtr(ur_device_handle_t, device_access_mode_t, size_t relOffset,
                      size_t size, ze_command_list_handle_t cmdList,
                      wait_list_view &waitListView) override;
-  void *mapHostPtr(ur_map_flags_t, size_t offset, size_t size,
+  void *mapHostPtr(ur_map_flags_t, size_t relOffset, size_t size,
                    ze_command_list_handle_t cmdList,
                    wait_list_view &waitListView) override;
   void unmapHostPtr(void *pMappedPtr, ze_command_list_handle_t cmdList,
@@ -244,8 +259,12 @@ struct ur_mem_image_t : v2::ur_object_t {
 
   ur_context_handle_t getContext() const { return hContext; }
 
+  // Device the image was created on; null for images from native handles.
+  ur_device_handle_t getDevice() const { return hDevice; }
+
 private:
   const ur_context_handle_t hContext;
+  ur_device_handle_t hDevice = nullptr;
   v2::raii::ze_image_handle_t zeImage;
   ZeStruct<ze_image_desc_t> zeImageDesc;
 };

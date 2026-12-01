@@ -560,62 +560,42 @@ ur_result_t urEventGetProfilingInfo(
   UrReturnHelper ReturnValue(PropValueSize, PropValue, PropValueSizeRet);
 
   // For timestamped events we have the timestamps ready directly on the event
-  // handle, so we short-circuit the return.
+  // handle, so we short-circuit the return. The tag is an empty command, so
+  // all timestamps (queued, submit, start, end, complete) are the single
+  // GPU-written completion time.
   // We don't support user events with timestamps due to requiring the UrQueue.
   if (isTimestampedEvent && Event->UrQueue) {
-    uint64_t ContextStartTime = Event->RecordEventStartTimestamp;
-    switch (PropName) {
-    case UR_PROFILING_INFO_COMMAND_QUEUED:
-    case UR_PROFILING_INFO_COMMAND_SUBMIT:
-      return ReturnValue(ContextStartTime);
-    case UR_PROFILING_INFO_COMMAND_END:
-    case UR_PROFILING_INFO_COMMAND_START: {
-      // If RecordEventEndTimestamp on the event is non-zero it means it has
-      // collected the result of the queue already. In that case it has been
-      // adjusted and is ready for immediate return.
-      if (Event->RecordEventEndTimestamp)
-        return ReturnValue(Event->RecordEventEndTimestamp);
+    // If RecordEventEndTimestamp on the event is non-zero it means it has
+    // collected the result of the queue already. In that case it has been
+    // adjusted and is ready for immediate return.
+    if (Event->RecordEventEndTimestamp)
+      return ReturnValue(Event->RecordEventEndTimestamp);
 
-      // Otherwise we need to collect it from the queue.
-      auto Entry = Event->UrQueue->EndTimeRecordings.find(Event);
+    // Otherwise we need to collect it from the queue.
+    auto Entry = Event->UrQueue->EndTimeRecordings.find(Event);
 
-      // Unexpected state if there is no end-time record.
-      if (Entry == Event->UrQueue->EndTimeRecordings.end())
-        return UR_RESULT_ERROR_UNKNOWN;
-      auto &EndTimeRecording = Entry->second;
+    // Unexpected state if there is no end-time record.
+    if (Entry == Event->UrQueue->EndTimeRecordings.end())
+      return UR_RESULT_ERROR_UNKNOWN;
+    auto &EndTimeRecording = Entry->second;
 
-      // End time needs to be adjusted for resolution and valid bits.
-      uint64_t ContextEndTime =
-          (EndTimeRecording & TimestampMaxValue) * ZeTimerResolution;
+    // End time needs to be adjusted for resolution and valid bits. A single
+    // timestamp has no separate start value to detect wrap-around against.
+    uint64_t ContextEndTime =
+        (EndTimeRecording & TimestampMaxValue) * ZeTimerResolution;
 
-      // If the result is 0, we have not yet gotten results back and so we just
-      // return it.
-      if (ContextEndTime == 0)
-        return ReturnValue(ContextEndTime);
-
-      // Handle a possible wrap-around (the underlying HW counter is < 64-bit).
-      // Note, it will not report correct time if there were multiple wrap
-      // arounds, and the longer term plan is to enlarge the capacity of the
-      // HW timestamps.
-      if (ContextEndTime < ContextStartTime)
-        ContextEndTime += TimestampMaxValue * ZeTimerResolution;
-
-      // Now that we have the result, there is no need to keep it in the queue
-      // anymore, so we cache it on the event and evict the record from the
-      // queue.
-      Event->RecordEventEndTimestamp = ContextEndTime;
-      Event->UrQueue->EndTimeRecordings.erase(Entry);
-
+    // If the result is 0, we have not yet gotten results back and so we just
+    // return it.
+    if (ContextEndTime == 0)
       return ReturnValue(ContextEndTime);
-    }
-    case UR_PROFILING_INFO_COMMAND_COMPLETE:
-      UR_LOG(ERR, "urEventGetProfilingInfo: "
-                  "UR_PROFILING_INFO_COMMAND_COMPLETE not supported");
-      return UR_RESULT_ERROR_UNSUPPORTED_ENUMERATION;
-    default:
-      UR_LOG(ERR, "urEventGetProfilingInfo: not supported ParamName");
-      return UR_RESULT_ERROR_INVALID_VALUE;
-    }
+
+    // Now that we have the result, there is no need to keep it in the queue
+    // anymore, so we cache it on the event and evict the record from the
+    // queue.
+    Event->RecordEventEndTimestamp = ContextEndTime;
+    Event->UrQueue->EndTimeRecordings.erase(Entry);
+
+    return ReturnValue(ContextEndTime);
   }
 
   ze_kernel_timestamp_result_t tsResult;
@@ -755,8 +735,6 @@ ur_result_t urEnqueueTimestampRecordingExp(
   // Lock automatically releases when this goes out of scope.
   std::scoped_lock<ur_shared_mutex> lock(Queue->Mutex);
 
-  ur_device_handle_t Device = Queue->Device;
-
   bool UseCopyEngine = false;
   ur_ze_event_list_t TmpWaitList;
   UR_CALL(TmpWaitList.createAndRetainUrZeEventList(
@@ -779,11 +757,6 @@ ur_result_t urEnqueueTimestampRecordingExp(
 
   // Reset the end timestamp, in case it has been previously used.
   OutEventInternal->RecordEventEndTimestamp = 0;
-
-  uint64_t DeviceStartTimestamp = 0;
-  UR_CALL(ur::level_zero::urDeviceGetGlobalTimestamps(
-      common_cast(Device), &DeviceStartTimestamp, nullptr));
-  OutEventInternal->RecordEventStartTimestamp = DeviceStartTimestamp;
 
   // Mark this event as timestamped
   OutEventInternal->IsTimestamped = true;
@@ -1076,13 +1049,15 @@ ur_result_t urIPCOpenEventHandleExp(::ur_context_handle_t /*hContext*/,
 
 ur_result_t ur_event_handle_t_::getOrCreateHostVisibleEvent(
     ze_event_handle_t &ZeHostVisibleEvent) {
-  auto UrQueue = this->UrQueue;
-  std::scoped_lock<ur_shared_mutex, ur_shared_mutex> Lock(UrQueue->Mutex,
+  auto *Queue = UrQueue;
+  std::scoped_lock<ur_shared_mutex, ur_shared_mutex> Lock(Queue->Mutex,
                                                           this->Mutex);
 
   if (!HostVisibleEvent) {
-    this->IsCreatingHostProxyEvent = true;
-    if (UrQueue->ZeEventsScope != OnDemandHostVisibleProxy)
+    HostProxyCreatorThread.store(std::this_thread::get_id());
+    OnScopeExit ResetCreator(
+        [this]() { HostProxyCreatorThread.store(std::thread::id{}); });
+    if (Queue->ZeEventsScope != OnDemandHostVisibleProxy)
       die("getOrCreateHostVisibleEvent: missing host-visible event");
 
     // Submit the command(s) signalling the proxy event to the queue.
@@ -1094,29 +1069,28 @@ ur_result_t ur_event_handle_t_::getOrCreateHostVisibleEvent(
     // We want to batch these commands to avoid extra submissions (costly)
     bool OkToBatch = true;
 
-    ur_command_list_ptr_t CommandList{};
-    UR_CALL(UrQueue->Context->getAvailableCommandList(
-        UrQueue, CommandList, false /* UseCopyEngine */, 0, nullptr, OkToBatch,
-        nullptr /*ForcedCmdQueue*/))
+    ur_command_list_ptr_t ProxyCommandList{};
+    UR_CALL(Queue->Context->getAvailableCommandList(
+        Queue, ProxyCommandList, false /* UseCopyEngine */, 0, nullptr,
+        OkToBatch, nullptr /*ForcedCmdQueue*/))
 
     // Create a "proxy" host-visible event.
     UR_CALL(createEventAndAssociateQueue(
-        UrQueue, &HostVisibleEvent, UR_EXT_COMMAND_TYPE_USER, CommandList,
+        Queue, &HostVisibleEvent, UR_EXT_COMMAND_TYPE_USER, ProxyCommandList,
         /* IsInternal */ false, /* IsMultiDevice */ false,
         /* HostVisible */ true));
 
     if (this->IsInnerBatchedEvent) {
       ZE2UR_CALL(zeCommandListAppendBarrier,
-                 (CommandList->first, ZeEvent, 0, nullptr));
+                 (ProxyCommandList->first, ZeEvent, 0, nullptr));
     } else {
       ZE2UR_CALL(zeCommandListAppendWaitOnEvents,
-                 (CommandList->first, 1, &ZeEvent));
+                 (ProxyCommandList->first, 1, &ZeEvent));
     }
     ZE2UR_CALL(zeCommandListAppendSignalEvent,
-               (CommandList->first, HostVisibleEvent->ZeEvent));
+               (ProxyCommandList->first, HostVisibleEvent->ZeEvent));
 
-    UR_CALL(UrQueue->executeCommandList(CommandList, false, OkToBatch))
-    this->IsCreatingHostProxyEvent = false;
+    UR_CALL(Queue->executeCommandList(ProxyCommandList, false, OkToBatch))
   }
 
   ZeHostVisibleEvent = HostVisibleEvent->ZeEvent;
@@ -1160,11 +1134,8 @@ ur_result_t urEventReleaseInternal(ur_event_handle_t Event,
   }
   if (Event->CommandType == UR_COMMAND_ENQUEUE_COMMAND_BUFFER_EXP &&
       Event->CommandData) {
-    // Free the memory extra event allocated for profiling purposed.
-    command_buffer_profiling_t *ProfilingPtr =
-        static_cast<command_buffer_profiling_t *>(Event->CommandData);
-    delete[] ProfilingPtr->Timestamps;
-    delete ProfilingPtr;
+    // Free the memory extra event allocated for profiling purposes.
+    delete static_cast<command_buffer_profiling_t *>(Event->CommandData);
     Event->CommandData = nullptr;
   }
   if (Event->OwnNativeHandle) {
@@ -1277,10 +1248,12 @@ ur_result_t CleanupCompletedEvent(ur_event_handle_t Event, bool QueueLocked,
   std::list<ur_event_handle_t> EventsToBeReleased;
   ur_queue_handle_t AssociatedQueue = nullptr;
   {
-    // If the Event is already locked, then continue with the cleanup, otherwise
+    // If the Event is already locked by this thread (re-entry from
+    // getOrCreateHostVisibleEvent), then continue with the cleanup, otherwise
     // block on locking the event.
     std::unique_lock<ur_shared_mutex> EventLock(Event->Mutex, std::try_to_lock);
-    if (!EventLock.owns_lock() && !Event->IsCreatingHostProxyEvent) {
+    if (!EventLock.owns_lock() &&
+        Event->HostProxyCreatorThread.load() != std::this_thread::get_id()) {
       EventLock.lock();
     }
     if (SetEventCompleted)
@@ -1503,7 +1476,6 @@ ur_result_t ur::level_zero::v1::ur_event_handle_t_::reset() {
   completionBatch = std::nullopt;
   OriginAllocEvent = nullptr;
   IsTimestamped = false;
-  RecordEventStartTimestamp = 0;
   RecordEventEndTimestamp = 0;
 
   if (!isHostVisible())
@@ -1587,9 +1559,32 @@ ur_result_t ur_ze_event_list_t::createAndRetainUrZeEventList(
         NextImmCmdList != CurQueue->LastUsedCommandList;
   }
 
-  try {
-    uint32_t TmpListLength = 0;
+  uint32_t TmpListLength = 0;
+  bool CurQueueUnlocked = false;
+  ur_event_handle_t PendingMultiDeviceEvent = nullptr;
+  ur_event_handle_t PendingRetainedEvent = nullptr;
 
+  // On failure leave *this empty: release every event retained so far, free
+  // the arrays and make sure the caller's lock of CurQueue is held again.
+  bool Committed = false;
+  OnScopeExit Rollback([&]() {
+    if (Committed)
+      return;
+    if (CurQueueUnlocked)
+      CurQueue->Mutex.lock();
+    std::list<ur_event_handle_t> EventsToBeReleased;
+    this->Length = TmpListLength;
+    collectEventsForReleaseAndDestroyUrZeEventList(EventsToBeReleased);
+    for (ur_event_handle_t Event :
+         {PendingMultiDeviceEvent, PendingRetainedEvent}) {
+      if (Event)
+        EventsToBeReleased.push_back(Event);
+    }
+    for (ur_event_handle_t Event : EventsToBeReleased)
+      urEventReleaseInternal(Event);
+  });
+
+  try {
     if (IncludeLastCommandEvent) {
       this->ZeEventList = new ze_event_handle_t[EventListLength + 1];
       this->UrEventList = new ur_event_handle_t[EventListLength + 1];
@@ -1611,6 +1606,7 @@ ur_result_t ur_ze_event_list_t::createAndRetainUrZeEventList(
         WaitListEmptyOrAllEventsFromSameQueue(CurQueue, EventListLength,
                                               EventList)) {
       this->Length = TmpListLength;
+      Committed = true;
       return UR_RESULT_SUCCESS;
     }
 
@@ -1650,6 +1646,7 @@ ur_result_t ur_ze_event_list_t::createAndRetainUrZeEventList(
         // of this scope.
         if (Queue && Queue != CurQueue) {
           CurQueue->Mutex.unlock();
+          CurQueueUnlocked = true;
           QueueLock = std::unique_lock<ur_shared_mutex>(Queue->Mutex);
         }
 
@@ -1730,9 +1727,11 @@ ur_result_t ur_ze_event_list_t::createAndRetainUrZeEventList(
           UR_CALL(createEventAndAssociateQueue(
               Queue, &MultiDeviceEvent, EventList[I]->CommandType, CommandList,
               IsInternal, IsMultiDevice));
+          PendingMultiDeviceEvent = MultiDeviceEvent;
           MultiDeviceZeEvent = MultiDeviceEvent->ZeEvent;
           const auto &ZeCommandList = CommandList->first;
           EventList[I]->RefCount.retain();
+          PendingRetainedEvent = EventList[I];
 
           // Append a Barrier to wait on the original event while signalling the
           // new multi device event.
@@ -1744,26 +1743,34 @@ ur_result_t ur_ze_event_list_t::createAndRetainUrZeEventList(
 
           // Acquire lock of newly created MultiDeviceEvent to increase it's
           // RefCount
-          std::shared_lock<ur_shared_mutex> Lock(MultiDeviceEvent->Mutex);
+          std::shared_lock<ur_shared_mutex> MultiDeviceEventLock(
+              MultiDeviceEvent->Mutex);
 
           this->ZeEventList[TmpListLength] = MultiDeviceZeEvent;
           this->UrEventList[TmpListLength] = MultiDeviceEvent;
           this->UrEventList[TmpListLength]->RefCount.retain();
+          PendingMultiDeviceEvent = nullptr;
+          PendingRetainedEvent = nullptr;
         } else {
           this->ZeEventList[TmpListLength] = EventList[I]->ZeEvent;
           this->UrEventList[TmpListLength] = EventList[I];
           this->UrEventList[TmpListLength]->RefCount.retain();
         }
+        TmpListLength += 1;
 
         if (QueueLock.has_value()) {
+          // Drop the event lock first so CurQueue is not locked while an
+          // event lock is held (queue locks are taken before event locks).
+          Lock.unlock();
           QueueLock.reset();
           CurQueue->Mutex.lock();
+          CurQueueUnlocked = false;
         }
-        TmpListLength += 1;
       }
     }
 
     this->Length = TmpListLength;
+    Committed = true;
 
   } catch (...) {
     return UR_RESULT_ERROR_OUT_OF_HOST_MEMORY;
@@ -1780,9 +1787,9 @@ ur_result_t ur_ze_event_list_t::insert(ur_ze_event_list_t &Other) {
     ur_event_handle_t *PreUrEventList = this->UrEventList;
 
     // allocate new memory
-    uint32_t Length = PreLength + Other.Length;
-    this->ZeEventList = new ze_event_handle_t[Length];
-    this->UrEventList = new ur_event_handle_t[Length];
+    uint32_t NewLength = PreLength + Other.Length;
+    this->ZeEventList = new ze_event_handle_t[NewLength];
+    this->UrEventList = new ur_event_handle_t[NewLength];
 
     // copy elements
     uint32_t TmpListLength = 0;
@@ -1830,6 +1837,13 @@ ur_result_t ur_ze_event_list_t::collectEventsForReleaseAndDestroyUrZeEventList(
   }
 
   return UR_RESULT_SUCCESS;
+}
+
+void ur_ze_event_list_t::releaseAndDestroyUrZeEventList() {
+  std::list<ur_event_handle_t> EventsToBeReleased;
+  collectEventsForReleaseAndDestroyUrZeEventList(EventsToBeReleased);
+  for (ur_event_handle_t Event : EventsToBeReleased)
+    urEventReleaseInternal(Event);
 }
 
 // Tells if this event is with profiling capabilities.

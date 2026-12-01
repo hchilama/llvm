@@ -14,7 +14,12 @@ from utils.logger import log
 from utils.result import Result
 
 from ..base import Benchmark, Suite
-from .compute_enums import RUNTIMES, PROFILERS
+from .compute_enums import (
+    CUDA_COMPATIBLE_RUNTIMES,
+    DEFAULT_BENCHMARK_RUNTIMES,
+    PROFILERS,
+    RUNTIMES,
+)
 
 
 class ComputeBenchmark(Benchmark):
@@ -72,7 +77,6 @@ class ComputeBenchmark(Benchmark):
         parsed_results = self.__parse_output(result)
         ret = []
         for median, stddev in parsed_results:
-            unit = "instr" if self._profiler_type == PROFILERS.CPU_COUNTER else "μs"
             ret.append(
                 Result(
                     label=self.name(),
@@ -80,7 +84,7 @@ class ComputeBenchmark(Benchmark):
                     stddev=stddev,
                     command=command,
                     env=env_vars,
-                    unit=unit,
+                    unit=self._unit(),
                     git_url=self._suite.git_url(),
                     git_hash=self._suite.git_hash(),
                 )
@@ -124,11 +128,14 @@ class ComputeBenchmark(Benchmark):
 
     def _supported_runtimes(self) -> list[RUNTIMES]:
         """Base runtimes supported by this benchmark, can be overridden."""
-        # By default, support all runtimes except SYCL_PREVIEW
-        return [r for r in RUNTIMES if r != RUNTIMES.SYCL_PREVIEW]
+        return DEFAULT_BENCHMARK_RUNTIMES.copy()
 
     def _extra_env_vars(self) -> dict:
         return {}
+
+    def _unit(self) -> str:
+        """Unit of the reported values, can be overridden."""
+        return "instr" if self._profiler_type == PROFILERS.CPU_COUNTER else "μs"
 
     def _bin_args(self, flamegraph_enabled: bool = False) -> list[str]:
         # Subclasses must implement this and include all flags except --iterations;
@@ -143,12 +150,12 @@ class ComputeBenchmark(Benchmark):
 
     def __enabled_runtimes(self) -> list[RUNTIMES]:
         """Runtimes available given the current configuration."""
-        # Start with all supported runtimes and apply configuration filters
         runtimes = self._supported_runtimes()
 
-        # Remove Level Zero if using CUDA backend
         if options.ur_adapter == "cuda":
-            runtimes = [r for r in runtimes if r != RUNTIMES.LEVEL_ZERO]
+            return [
+                runtime for runtime in CUDA_COMPATIBLE_RUNTIMES if runtime in runtimes
+            ]
 
         return runtimes
 

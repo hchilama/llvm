@@ -267,20 +267,24 @@ static ur_usm_device_mem_flags_t getDeviceFlags(const ur_usm_desc_t *pUSMDesc) {
 
 ur_result_t ur_usm_pool_handle_t_::allocate(
     /// [in] handle of the context object
-    ur_context_handle_t hContext,
+    ur_context_handle_t hAllocContext,
     /// [in] handle of the device object
     ur_device_handle_t hDevice, const ur_usm_desc_t *pUSMDesc,
     ur_usm_type_t type, size_t size, void **ppRetMem) {
   uint32_t alignment = pUSMDesc ? pUSMDesc->align : 0;
 
-  if ((alignment & (alignment - 1)) != 0) {
+  // alignment == 0 means "no specific alignment requested" and is valid.
+  // Guard against it explicitly instead of relying on the (alignment - 1)
+  // unsigned underflow to 0xFFFFFFFF, which is well-defined but trips
+  // static analyzers (e.g. Coverity INTEGER_OVERFLOW) and obscures intent.
+  if (alignment != 0 && (alignment & (alignment - 1)) != 0) {
     return UR_RESULT_ERROR_INVALID_VALUE;
   }
 
   auto deviceFlags = getDeviceFlags(pUSMDesc);
 
   auto pool = getPool(usm::pool_descriptor{
-      v2_cast(this), v2_cast(hContext), common_cast(hDevice), type,
+      v2_cast(this), v2_cast(hAllocContext), common_cast(hDevice), type,
       bool(deviceFlags & UR_USM_DEVICE_MEM_FLAG_DEVICE_READ_ONLY)});
   if (!pool) {
     return UR_RESULT_ERROR_INVALID_ARGUMENT;
@@ -346,12 +350,13 @@ bool ur_usm_pool_handle_t_::hasPool(const umf_memory_pool_handle_t umfPool) {
 }
 
 std::optional<std::pair<void *, ur_event_handle_t>>
-ur_usm_pool_handle_t_::allocateEnqueued(ur_context_handle_t hContext,
+ur_usm_pool_handle_t_::allocateEnqueued(ur_context_handle_t hAllocContext,
                                         void *hQueue, bool isInOrderQueue,
                                         ur_device_handle_t hDevice,
                                         ur_usm_type_t type, size_t size) {
-  auto umfPool = getPool(usm::pool_descriptor{
-      v2_cast(this), v2_cast(hContext), common_cast(hDevice), type, false});
+  auto umfPool =
+      getPool(usm::pool_descriptor{v2_cast(this), v2_cast(hAllocContext),
+                                   common_cast(hDevice), type, false});
   if (!umfPool) {
     return std::nullopt;
   }
@@ -808,6 +813,9 @@ ur_result_t urUSMGetMemAllocInfo(
       break;
     case ZE_MEMORY_TYPE_SHARED:
       memAllocType = UR_USM_TYPE_SHARED;
+      break;
+    case ZE_MEMORY_TYPE_HOST_IMPORTED:
+      memAllocType = UR_USM_TYPE_HOST;
       break;
     default:
       UR_LOG(ERR, "urUSMGetMemAllocInfo: unexpected usm memory type");

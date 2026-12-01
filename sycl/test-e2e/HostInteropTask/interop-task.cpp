@@ -34,8 +34,8 @@ void checkBufferValues(BufferT Buffer, ValueT Value) {
 template <typename DataT>
 void copy(buffer<DataT, 1> &Src, buffer<DataT, 1> &Dst, queue &Q) {
   Q.submit([&](handler &CGH) {
-    auto SrcA = Src.template get_access<mode::read>(CGH);
-    auto DstA = Dst.template get_access<mode::write>(CGH);
+    auto SrcA = Src.template get_access<access_mode::read>(CGH);
+    auto DstA = Dst.template get_access<access_mode::write>(CGH);
 
     auto Func = [=](interop_handle IH) {
       auto NativeQ = IH.get_native_queue<backend::opencl>();
@@ -50,6 +50,8 @@ void copy(buffer<DataT, 1> &Src, buffer<DataT, 1> &Dst, queue &Q) {
 
       RC = clWaitForEvents(1, &Event);
       assert(RC == CL_SUCCESS);
+      RC = clReleaseEvent(Event);
+      assert(RC == CL_SUCCESS);
 
       assert(Q.get_backend() == IH.get_backend() &&
              "interop_handle::get_backend() returned a wrong value");
@@ -60,7 +62,7 @@ void copy(buffer<DataT, 1> &Src, buffer<DataT, 1> &Dst, queue &Q) {
 
 template <typename DataT> void modify(buffer<DataT, 1> &B, queue &Q) {
   Q.submit([&](handler &CGH) {
-    auto Acc = B.template get_access<mode::read_write>(CGH);
+    auto Acc = B.template get_access<access_mode::read_write>(CGH);
 
     auto Kernel = [=](item<1> Id) { Acc[Id] += 1; };
 
@@ -71,8 +73,8 @@ template <typename DataT> void modify(buffer<DataT, 1> &B, queue &Q) {
 template <typename DataT, DataT B1Init, DataT B2Init>
 void init(buffer<DataT, 1> &B1, buffer<DataT, 1> &B2, queue &Q) {
   Q.submit([&](handler &CGH) {
-    auto Acc1 = B1.template get_access<mode::write>(CGH);
-    auto Acc2 = B2.template get_access<mode::write>(CGH);
+    auto Acc1 = B1.template get_access<access_mode::write>(CGH);
+    auto Acc2 = B2.template get_access<access_mode::write>(CGH);
 
     CGH.parallel_for<Init<DataT>>(BUFFER_SIZE, [=](item<1> Id) {
       Acc1[Id] = -1;
@@ -156,7 +158,7 @@ void test3(queue &Q) {
   buffer<int, 1> Buffer{BUFFER_SIZE * 128};
 
   event Event = Q.submit([&](handler &CGH) {
-    auto Acc1 = Buffer.get_access<mode::write>(CGH);
+    auto Acc1 = Buffer.get_access<access_mode::write>(CGH);
 
     CGH.parallel_for<class Init3>(BUFFER_SIZE,
                                   [=](item<1> Id) { Acc1[Id] = 123; });
@@ -166,8 +168,12 @@ void test3(queue &Q) {
     auto Func = [=](interop_handle IH) {
       std::vector<cl_event> Ev = get_native<backend::opencl>(Event);
 
-      int RC = clWaitForEvents(1, Ev.data());
+      int RC = clWaitForEvents(static_cast<cl_uint>(Ev.size()), Ev.data());
       assert(RC == CL_SUCCESS);
+      for (cl_event NativeEvent : Ev) {
+        RC = clReleaseEvent(NativeEvent);
+        assert(RC == CL_SUCCESS);
+      }
     };
     CGH.host_task(Func);
   });
@@ -178,7 +184,7 @@ void test4(queue &Q) {
   buffer<int, 1> Buffer{BUFFER_SIZE};
 
   Q.submit([&](handler &CGH) {
-    auto Acc = Buffer.get_access<mode::write>(CGH);
+    auto Acc = Buffer.get_access<access_mode::write>(CGH);
     auto Func = [=](interop_handle IH) { /*A no-op */ };
     CGH.host_task(Func);
   });
@@ -189,7 +195,7 @@ void test5(queue &Q) {
   buffer<int, 1> Buffer2{BUFFER_SIZE};
 
   Q.submit([&](handler &CGH) {
-    auto Acc = Buffer1.template get_access<mode::write>(CGH);
+    auto Acc = Buffer1.template get_access<access_mode::write>(CGH);
 
     auto Kernel = [=](item<1> Id) { Acc[Id] = 123; };
     CGH.parallel_for<class Test5Init>(Acc.get_count(), Kernel);

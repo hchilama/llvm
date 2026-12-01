@@ -19,6 +19,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Instrumentation/ThreadSanitizer.h"
+#include "InstrumentationOptions.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -53,41 +54,6 @@
 using namespace llvm;
 
 #define DEBUG_TYPE "tsan"
-
-static cl::opt<bool> ClInstrumentMemoryAccesses(
-    "tsan-instrument-memory-accesses", cl::init(true),
-    cl::desc("Instrument memory accesses"), cl::Hidden);
-static cl::opt<bool>
-    ClInstrumentFuncEntryExit("tsan-instrument-func-entry-exit", cl::init(true),
-                              cl::desc("Instrument function entry and exit"),
-                              cl::Hidden);
-static cl::opt<bool> ClHandleCxxExceptions(
-    "tsan-handle-cxx-exceptions", cl::init(true),
-    cl::desc("Handle C++ exceptions (insert cleanup blocks for unwinding)"),
-    cl::Hidden);
-static cl::opt<bool> ClInstrumentAtomics("tsan-instrument-atomics",
-                                         cl::init(true),
-                                         cl::desc("Instrument atomics"),
-                                         cl::Hidden);
-static cl::opt<bool> ClInstrumentMemIntrinsics(
-    "tsan-instrument-memintrinsics", cl::init(true),
-    cl::desc("Instrument memintrinsics (memset/memcpy/memmove)"), cl::Hidden);
-static cl::opt<bool> ClDistinguishVolatile(
-    "tsan-distinguish-volatile", cl::init(false),
-    cl::desc("Emit special instrumentation for accesses to volatiles"),
-    cl::Hidden);
-static cl::opt<bool> ClInstrumentReadBeforeWrite(
-    "tsan-instrument-read-before-write", cl::init(false),
-    cl::desc("Do not eliminate read instrumentation for read-before-writes"),
-    cl::Hidden);
-static cl::opt<bool> ClCompoundReadBeforeWrite(
-    "tsan-compound-read-before-write", cl::init(false),
-    cl::desc("Emit special compound instrumentation for reads-before-writes"),
-    cl::Hidden);
-static cl::opt<bool>
-    ClOmitNonCaptured("tsan-omit-by-pointer-capturing", cl::init(true),
-                      cl::desc("Omit accesses due to pointer capturing"),
-                      cl::Hidden);
 
 static cl::opt<bool> ClSpirOffloadLocals("tsan-spir-locals",
                                          cl::desc("instrument local pointer"),
@@ -188,9 +154,10 @@ private:
 /// ensures the __tsan_init function is in the list of global constructors for
 /// the module.
 struct ThreadSanitizer {
-  ThreadSanitizer() {
+  ThreadSanitizer(const InstrumentationOptions &Opts) : Opts(Opts) {
     // Check options and warn user.
-    if (ClInstrumentReadBeforeWrite && ClCompoundReadBeforeWrite) {
+    if (Opts.tsan_instrument_read_before_write &&
+        Opts.tsan_compound_read_before_write) {
       errs()
           << "warning: Option -tsan-compound-read-before-write has no effect "
              "when -tsan-instrument-read-before-write is set.\n";
@@ -226,6 +193,7 @@ private:
 
   std::optional<ThreadSanitizerOnSpirv> Spirv;
 
+  const InstrumentationOptions &Opts;
   Type *IntptrTy;
   FunctionCallee TsanFuncEntry;
   FunctionCallee TsanFuncExit;
@@ -267,7 +235,7 @@ void insertModuleCtor(Module &M) {
 
 PreservedAnalyses ThreadSanitizerPass::run(Function &F,
                                            FunctionAnalysisManager &FAM) {
-  ThreadSanitizer TSan;
+  ThreadSanitizer TSan(InstrumentationOptions::Global);
   if (TSan.sanitizeFunction(F, FAM.getResult<TargetLibraryAnalysis>(F)))
     return PreservedAnalyses::none();
   return PreservedAnalyses::all();
@@ -552,11 +520,13 @@ void ThreadSanitizerOnSpirv::instrumentGlobalVariables() {
   ArrayType *ArrayTy = ArrayType::get(StructTy, DeviceGlobalMetadata.size());
   Constant *MetadataInitializer =
       ConstantArray::get(ArrayTy, DeviceGlobalMetadata);
-  GlobalVariable *MsanDeviceGlobalMetadata = new GlobalVariable(
-      M, MetadataInitializer->getType(), false, GlobalValue::AppendingLinkage,
-      MetadataInitializer, "__TsanDeviceGlobalMetadata", nullptr,
+  std::string TsanDeviceGlobalMetadataName =
+      ("__TsanDeviceGlobalMetadata_" + computeMetadataUniqueId(M)).str();
+  GlobalVariable *TsanDeviceGlobalMetadata = new GlobalVariable(
+      M, MetadataInitializer->getType(), false, GlobalValue::ExternalLinkage,
+      MetadataInitializer, TsanDeviceGlobalMetadataName, nullptr,
       GlobalValue::NotThreadLocal, 1);
-  MsanDeviceGlobalMetadata->setUnnamedAddr(GlobalValue::UnnamedAddr::Local);
+  TsanDeviceGlobalMetadata->setUnnamedAddr(GlobalValue::UnnamedAddr::Local);
 }
 
 void ThreadSanitizerOnSpirv::instrumentStaticLocalMemory() {
@@ -695,7 +665,6 @@ void ThreadSanitizerOnSpirv::initializeKernelCallerMap(Function *F) {
 
 void ThreadSanitizerOnSpirv::instrumentKernelsMetadata() {
   SmallVector<Constant *, 8> SpirKernelsMetadata;
-  SmallVector<uint8_t, 256> KernelNamesBytes;
 
   // SpirKernelsMetadata only saves fixed kernels, and is described by
   // following structure:
@@ -710,7 +679,6 @@ void ThreadSanitizerOnSpirv::instrumentKernelsMetadata() {
 
       if (isSupportedSPIRKernel(F)) {
         auto KernelName = F.getName();
-        KernelNamesBytes.append(KernelName.begin(), KernelName.end());
         auto *KernelNameGV = GetOrCreateGlobalString(
             "__tsan_kernel", KernelName, kSpirOffloadConstantAS);
         SpirKernelsMetadata.emplace_back(ConstantStruct::get(
@@ -723,9 +691,11 @@ void ThreadSanitizerOnSpirv::instrumentKernelsMetadata() {
   ArrayType *ArrayTy = ArrayType::get(StructTy, SpirKernelsMetadata.size());
   Constant *MetadataInitializer =
       ConstantArray::get(ArrayTy, SpirKernelsMetadata);
+  std::string TsanKernelMetadataName =
+      ("__TsanKernelMetadata_" + computeMetadataUniqueId(M)).str();
   GlobalVariable *TsanSpirKernelMetadata = new GlobalVariable(
-      M, MetadataInitializer->getType(), false, GlobalValue::AppendingLinkage,
-      MetadataInitializer, "__TsanKernelMetadata", nullptr,
+      M, MetadataInitializer->getType(), false, GlobalValue::ExternalLinkage,
+      MetadataInitializer, TsanKernelMetadataName, nullptr,
       GlobalValue::NotThreadLocal, 1);
   TsanSpirKernelMetadata->setUnnamedAddr(GlobalValue::UnnamedAddr::Local);
   // Add device global attributes
@@ -733,9 +703,8 @@ void ThreadSanitizerOnSpirv::instrumentKernelsMetadata() {
       "sycl-device-global-size", std::to_string(DL.getTypeAllocSize(ArrayTy)));
   TsanSpirKernelMetadata->addAttribute("sycl-device-image-scope");
   TsanSpirKernelMetadata->addAttribute("sycl-host-access", "0"); // read only
-  TsanSpirKernelMetadata->addAttribute(
-      "sycl-unique-id",
-      computeKernelMetadataUniqueId("__TsanKernelMetadata", KernelNamesBytes));
+  TsanSpirKernelMetadata->addAttribute("sycl-unique-id",
+                                       TsanKernelMetadataName);
   TsanSpirKernelMetadata->setDSOLocal(true);
 }
 
@@ -765,7 +734,7 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
     Spirv->initialize();
   }
 
-  IRBuilder<> IRB(Ctx);
+  IRBuilder<> IRB(M);
   AttributeList Attr;
   Attr = Attr.addFnAttribute(Ctx, Attribute::NoUnwind);
   // Initialize the callbacks.
@@ -991,13 +960,14 @@ void ThreadSanitizer::chooseInstructionsToInstrument(
 
     if (!IsWrite) {
       const auto WriteEntry = WriteTargets.find(Addr);
-      if (!ClInstrumentReadBeforeWrite && WriteEntry != WriteTargets.end()) {
+      if (!Opts.tsan_instrument_read_before_write &&
+          WriteEntry != WriteTargets.end()) {
         auto &WI = All[WriteEntry->second];
         // If we distinguish volatile accesses and if either the read or write
         // is volatile, do not omit any instrumentation.
-        const bool AnyVolatile =
-            ClDistinguishVolatile && (cast<LoadInst>(I)->isVolatile() ||
-                                      cast<StoreInst>(WI.Inst)->isVolatile());
+        const bool AnyVolatile = Opts.tsan_distinguish_volatile &&
+                                 (cast<LoadInst>(I)->isVolatile() ||
+                                  cast<StoreInst>(WI.Inst)->isVolatile());
         if (!AnyVolatile) {
           // We will write to this temp, so no reason to analyze the read.
           // Mark the write instruction as compound.
@@ -1016,7 +986,7 @@ void ThreadSanitizer::chooseInstructionsToInstrument(
     const AllocaInst *AI = findAllocaForValue(Addr);
     // Instead of Addr, we should check whether its base pointer is captured.
     if (AI && !PointerMayBeCaptured(AI, /*ReturnCaptures=*/true) &&
-        ClOmitNonCaptured) {
+        Opts.tsan_omit_by_pointer_capturing) {
       // The variable is addressable but not captured, so it cannot be
       // referenced from a different thread and participate in a data race
       // (see llvm/Analysis/CaptureTracking.h for details).
@@ -1046,10 +1016,10 @@ static bool isTsanAtomic(const Instruction *I) {
 }
 
 void ThreadSanitizer::InsertRuntimeIgnores(Function &F) {
-  InstrumentationIRBuilder IRB(&F.getEntryBlock(),
-                               F.getEntryBlock().getFirstNonPHIIt());
+  InstrumentationIRBuilder IRB(F.getEntryBlock().getFirstNonPHIIt());
   IRB.CreateCall(TsanIgnoreBegin);
-  EscapeEnumerator EE(F, "tsan_ignore_cleanup", ClHandleCxxExceptions);
+  EscapeEnumerator EE(F, "tsan_ignore_cleanup",
+                      Opts.tsan_handle_cxx_exceptions);
   while (IRBuilder<> *AtExit = EE.Next()) {
     InstrumentationIRBuilder::ensureDebugInfo(*AtExit, F);
     AtExit->CreateCall(TsanIgnoreEnd);
@@ -1129,7 +1099,7 @@ bool ThreadSanitizer::sanitizeFunction(Function &F,
   // (e.g. variables that do not escape, etc).
 
   // Instrument memory accesses only if we want to report bugs in the function.
-  if (ClInstrumentMemoryAccesses && SanitizeFunction)
+  if (Opts.tsan_instrument_memory_accesses && SanitizeFunction)
     for (const auto &II : AllLoadsAndStores) {
       Res |= instrumentLoadOrStore(II, DL);
     }
@@ -1138,12 +1108,12 @@ bool ThreadSanitizer::sanitizeFunction(Function &F,
   // implement synchronization).
   // TODO: Disable atomics check for spirv target temporarily, will support it
   // later.
-  if (!Spirv && ClInstrumentAtomics)
+  if (!Spirv && Opts.tsan_instrument_atomics)
     for (auto *Inst : AtomicAccesses) {
       Res |= instrumentAtomic(Inst, DL);
     }
 
-  if (ClInstrumentMemIntrinsics && SanitizeFunction)
+  if (Opts.tsan_instrument_memintrinsics && SanitizeFunction)
     for (auto *Inst : MemIntrinCalls) {
       Res |= instrumentMemIntrinsic(Inst);
     }
@@ -1168,16 +1138,15 @@ bool ThreadSanitizer::sanitizeFunction(Function &F,
     Res |= Spirv->instrumentAllocInst(&F, Allocas);
 
   // Instrument function entry/exit points if there were instrumented accesses.
-  if ((Res || HasCalls) && ClInstrumentFuncEntryExit) {
-    InstrumentationIRBuilder IRB(&F.getEntryBlock(),
-                                 F.getEntryBlock().getFirstNonPHIIt());
+  if ((Res || HasCalls) && Opts.tsan_instrument_func_entry_exit) {
+    InstrumentationIRBuilder IRB(F.getEntryBlock().getFirstNonPHIIt());
     auto ProgramAsPtrTy = PointerType::get(F.getParent()->getContext(),
                                            DL.getProgramAddressSpace());
     Value *ReturnAddress = IRB.CreateIntrinsic(
         Intrinsic::returnaddress, {ProgramAsPtrTy}, IRB.getInt32(0));
     IRB.CreateCall(TsanFuncEntry, ReturnAddress);
 
-    EscapeEnumerator EE(F, "tsan_cleanup", ClHandleCxxExceptions);
+    EscapeEnumerator EE(F, "tsan_cleanup", Opts.tsan_handle_cxx_exceptions);
     while (IRBuilder<> *AtExit = EE.Next()) {
       InstrumentationIRBuilder::ensureDebugInfo(*AtExit, F);
       AtExit->CreateCall(TsanFuncExit, {});
@@ -1232,9 +1201,9 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
 
   const Align Alignment = IsWrite ? cast<StoreInst>(II.Inst)->getAlign()
                                   : cast<LoadInst>(II.Inst)->getAlign();
-  const bool IsCompoundRW =
-      ClCompoundReadBeforeWrite && (II.Flags & InstructionInfo::kCompoundRW);
-  const bool IsVolatile = ClDistinguishVolatile &&
+  const bool IsCompoundRW = Opts.tsan_compound_read_before_write &&
+                            (II.Flags & InstructionInfo::kCompoundRW);
+  const bool IsVolatile = Opts.tsan_distinguish_volatile &&
                           (IsWrite ? cast<StoreInst>(II.Inst)->isVolatile()
                                    : cast<LoadInst>(II.Inst)->isVolatile());
   assert((!IsVolatile || !IsCompoundRW) && "Compound volatile invalid!");

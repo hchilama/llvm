@@ -51,7 +51,6 @@
 #include <llvm/Transforms/Utils/FixIrreducible.h>
 #include <llvm/Transforms/Utils/LowerSwitch.h>
 #include <llvm/Transforms/Utils/Mem2Reg.h>
-#include <llvm/Transforms/Utils/UnifyFunctionExitNodes.h>
 
 #include <cassert>
 
@@ -75,6 +74,7 @@
 #include "transform/passes.h"
 #include "transform/scalarization_pass.h"
 #include "transform/ternary_transform_pass.h"
+#include "transform/unify_function_exit_nodes_pass.h"
 
 #define DEBUG_TYPE "vecz"
 using namespace llvm;
@@ -83,8 +83,10 @@ using namespace vecz;
 VeczPassMachinery::VeczPassMachinery(
     llvm::LLVMContext &llvmCtx, llvm::TargetMachine *TM,
     VectorizationContext &Ctx, bool verifyEach,
-    compiler::utils::DebugLogging debugLogLevel)
-    : compiler::utils::PassMachinery(llvmCtx, TM, verifyEach, debugLogLevel),
+    compiler::utils::DebugLogging debugLogLevel,
+    llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS)
+    : compiler::utils::PassMachinery(llvmCtx, TM, verifyEach, debugLogLevel,
+                                     std::move(FS)),
       Ctx(Ctx) {}
 
 void VeczPassMachinery::registerPasses() {
@@ -123,12 +125,11 @@ void VeczPassMachinery::addClassToPassNames() {
 
   // Register a callback which skips all passes once we've failed to vectorize
   // a function.
-  PIC.registerShouldRunOptionalPassCallback([&](StringRef, llvm::Any IR) {
-    const Function *const *FPtr = any_cast<const Function *>(&IR);
-    const Function *F = FPtr ? *FPtr : nullptr;
+  PIC.registerShouldRunOptionalPassCallback([&](StringRef, llvm::IRUnitRef IR) {
+    const Function *F = dyn_cast<Function>(IR);
     if (!F) {
-      if (const auto *const *L = any_cast<const Loop *>(&IR)) {
-        F = (*L)->getHeader()->getParent();
+      if (const auto *const L = dyn_cast<Loop>(IR)) {
+        F = L->getHeader()->getParent();
       } else {
         // Always run module passes
         return true;
@@ -150,7 +151,7 @@ void VeczPassMachinery::addClassToPassNames() {
 void VeczPassMachinery::registerPassCallbacks() {
   // Add a backwards-compatible way of supporting simplifycfg, which used
   // to be called simplify-cfg before LLVM 12.
-  PB.registerPipelineParsingCallback(
+  PB->registerPipelineParsingCallback(
       [](StringRef Name, ModulePassManager &PM,
          ArrayRef<PassBuilder::PipelineElement>) {
 #define MODULE_PASS(NAME, CREATE_PASS)                                         \

@@ -4023,6 +4023,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueMemBufferRead(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -4107,6 +4111,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueMemBufferWrite(
   if (getContext()->enableLeakChecking && result == UR_RESULT_SUCCESS &&
       phEvent) {
     getContext()->refCountContext->createRefCount(*phEvent);
+  }
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
   }
 
   return result;
@@ -4236,6 +4244,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueMemBufferReadRect(
   if (getContext()->enableLeakChecking && result == UR_RESULT_SUCCESS &&
       phEvent) {
     getContext()->refCountContext->createRefCount(*phEvent);
+  }
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
   }
 
   return result;
@@ -4368,6 +4380,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueMemBufferWriteRect(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -4464,6 +4480,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueMemBufferCopy(
   if (getContext()->enableLeakChecking && result == UR_RESULT_SUCCESS &&
       phEvent) {
     getContext()->refCountContext->createRefCount(*phEvent);
+  }
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
   }
 
   return result;
@@ -4601,6 +4621,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueMemBufferCopyRect(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -4702,6 +4726,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueMemBufferFill(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -4796,6 +4824,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueMemImageRead(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -4888,6 +4920,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueMemImageWrite(
   if (getContext()->enableLeakChecking && result == UR_RESULT_SUCCESS &&
       phEvent) {
     getContext()->refCountContext->createRefCount(*phEvent);
+  }
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
   }
 
   return result;
@@ -4994,6 +5030,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueMemImageCopy(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -5086,6 +5126,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueMemBufferMap(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -5156,6 +5200,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueMemUnmap(
   if (getContext()->enableLeakChecking && result == UR_RESULT_SUCCESS &&
       phEvent) {
     getContext()->refCountContext->createRefCount(*phEvent);
+  }
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
   }
 
   return result;
@@ -5247,6 +5295,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueUSMFill(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -5336,6 +5388,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueUSMMemcpy(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -5415,6 +5471,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueUSMPrefetch(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -5469,6 +5529,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueUSMAdvise(
   if (getContext()->enableLeakChecking && result == UR_RESULT_SUCCESS &&
       phEvent) {
     getContext()->refCountContext->createRefCount(*phEvent);
+  }
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
   }
 
   return result;
@@ -5576,6 +5640,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueUSMFill2D(
       pfnUSMFill2D(hQueue, pMem, pitch, patternSize, pPattern, width, height,
                    numEventsInWaitList, phEventWaitList, phEvent);
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -5680,6 +5748,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueUSMMemcpy2D(
       pfnUSMMemcpy2D(hQueue, blocking, pDst, dstPitch, pSrc, srcPitch, width,
                      height, numEventsInWaitList, phEventWaitList, phEvent);
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -5766,6 +5838,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueDeviceGlobalVariableWrite(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -5850,6 +5926,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueDeviceGlobalVariableRead(
   if (getContext()->enableLeakChecking && result == UR_RESULT_SUCCESS &&
       phEvent) {
     getContext()->refCountContext->createRefCount(*phEvent);
+  }
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
   }
 
   return result;
@@ -5939,6 +6019,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueReadHostPipe(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -6025,6 +6109,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueWriteHostPipe(
   if (getContext()->enableLeakChecking && result == UR_RESULT_SUCCESS &&
       phEvent) {
     getContext()->refCountContext->createRefCount(*phEvent);
+  }
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
   }
 
   return result;
@@ -6140,6 +6228,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueKernelLaunchWithArgsExp(
   if (getContext()->enableLeakChecking && result == UR_RESULT_SUCCESS &&
       phEvent) {
     getContext()->refCountContext->createRefCount(*phEvent);
+  }
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
   }
 
   return result;
@@ -6814,6 +6906,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueUSMDeviceAllocExp(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -6889,6 +6985,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueUSMSharedAllocExp(
   if (getContext()->enableLeakChecking && result == UR_RESULT_SUCCESS &&
       phEvent) {
     getContext()->refCountContext->createRefCount(*phEvent);
+  }
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
   }
 
   return result;
@@ -6968,6 +7068,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueUSMHostAllocExp(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -7033,6 +7137,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueUSMFreeExp(
   if (getContext()->enableLeakChecking && result == UR_RESULT_SUCCESS &&
       phEvent) {
     getContext()->refCountContext->createRefCount(*phEvent);
+  }
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
   }
 
   return result;
@@ -7882,6 +7990,10 @@ __urdlllocal ur_result_t UR_APICALL urBindlessImagesImageCopyExp(
       pDstImageFormat, pCopyRegion, imageCopyFlags, imageCopyInputTypes,
       numEventsInWaitList, phEventWaitList, phEvent);
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -8711,6 +8823,10 @@ __urdlllocal ur_result_t UR_APICALL urBindlessImagesSignalExternalSemaphoreExp(
   ur_result_t result = pfnSignalExternalSemaphoreExp(
       hQueue, hSemaphore, hasSignalValue, signalValue, numEventsInWaitList,
       phEventWaitList, phEvent);
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
 
   return result;
 }
@@ -9573,6 +9689,64 @@ __urdlllocal ur_result_t UR_APICALL urProgramLinkExp(
 
   ur_result_t result = pfnLinkExp(hContext, numDevices, phDevices, flags, count,
                                   phPrograms, pOptions, phProgram);
+
+  return result;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+/// @brief Intercept function for urUSMGetHandleForAddressRangeExp
+__urdlllocal ur_result_t UR_APICALL urUSMGetHandleForAddressRangeExp(
+    /// [in] handle of the context object
+    ur_context_handle_t hContext,
+    /// [in] start of the address range
+    const void *pMem,
+    /// [in] size in bytes of the address range
+    size_t size,
+    /// [in] type of the handle to return
+    ur_exp_address_range_export_type_t exportType,
+    /// [in][optional] address range handle properties
+    const ur_exp_address_range_handle_properties_t *pProperties,
+    /// [out] the OS handle and the location of `pMem` within the object it
+    /// names
+    ur_exp_address_range_export_t *pExport) {
+  auto pfnGetHandleForAddressRangeExp =
+      getContext()->urDdiTable.USMExp.pfnGetHandleForAddressRangeExp;
+
+  if (nullptr == pfnGetHandleForAddressRangeExp) {
+    return UR_RESULT_ERROR_UNINITIALIZED;
+  }
+
+  if (getContext()->enableParameterValidation) {
+    if (NULL == pExport)
+      return UR_RESULT_ERROR_INVALID_NULL_POINTER;
+
+    if (NULL == pMem)
+      return UR_RESULT_ERROR_INVALID_NULL_POINTER;
+
+    if (NULL == hContext)
+      return UR_RESULT_ERROR_INVALID_NULL_HANDLE;
+
+    if (UR_EXP_ADDRESS_RANGE_EXPORT_TYPE_DMA_BUF_FD < exportType)
+      return UR_RESULT_ERROR_INVALID_ENUMERATION;
+
+    if (NULL != pProperties &&
+        UR_EXP_ADDRESS_RANGE_HANDLE_FLAGS_MASK & pProperties->flags)
+      return UR_RESULT_ERROR_INVALID_ENUMERATION;
+
+    if (size == 0)
+      return UR_RESULT_ERROR_INVALID_SIZE;
+
+    if (NULL != pProperties && pProperties->flags != 0)
+      return UR_RESULT_ERROR_UNSUPPORTED_FEATURE;
+  }
+
+  if (getContext()->enableLifetimeValidation &&
+      !getContext()->refCountContext->isReferenceValid(hContext)) {
+    URLOG_CTX_INVALID_REFERENCE(hContext);
+  }
+
+  ur_result_t result = pfnGetHandleForAddressRangeExp(
+      hContext, pMem, size, exportType, pProperties, pExport);
 
   return result;
 }
@@ -11300,6 +11474,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueCommandBufferExp(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -11697,6 +11875,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueNativeCommandExp(
     getContext()->refCountContext->createRefCount(*phEvent);
   }
 
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
+  }
+
   return result;
 }
 
@@ -11963,6 +12145,10 @@ __urdlllocal ur_result_t UR_APICALL urEnqueueGraphExp(
   if (getContext()->enableLeakChecking && result == UR_RESULT_SUCCESS &&
       phEvent) {
     getContext()->refCountContext->createRefCount(*phEvent);
+  }
+
+  if (getContext()->enableLaunchBlocking && result == UR_RESULT_SUCCESS) {
+    result = getContext()->blockOnQueue(hQueue);
   }
 
   return result;
@@ -13650,6 +13836,11 @@ UR_DLLEXPORT ur_result_t UR_APICALL urGetUSMExpProcAddrTable(
   dditable.pfnPitchedAllocExp = pDdiTable->pfnPitchedAllocExp;
   pDdiTable->pfnPitchedAllocExp = ur_validation_layer::urUSMPitchedAllocExp;
 
+  dditable.pfnGetHandleForAddressRangeExp =
+      pDdiTable->pfnGetHandleForAddressRangeExp;
+  pDdiTable->pfnGetHandleForAddressRangeExp =
+      ur_validation_layer::urUSMGetHandleForAddressRangeExp;
+
   dditable.pfnContextMemcpyExp = pDdiTable->pfnContextMemcpyExp;
   pDdiTable->pfnContextMemcpyExp = ur_validation_layer::urUSMContextMemcpyExp;
 
@@ -13879,8 +14070,13 @@ ur_result_t context_t::init(ur_dditable_t *dditable,
     }
   }
 
+  // Not part of full validation: it changes when commands run.
+  if (enabledLayerNames.count(nameLaunchBlocking)) {
+    enableLaunchBlocking = true;
+  }
+
   if (!enableParameterValidation && !enableLeakChecking &&
-      !enableLifetimeValidation) {
+      !enableLifetimeValidation && !enableLaunchBlocking) {
     return result;
   }
 

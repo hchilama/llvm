@@ -56,9 +56,10 @@ uint64_t event_profiling_data_t::getEventEndTimestamp() {
   assert(zeTimerResolution);
   assert(timestampMaxValue);
 
-  adjustedEventEndTimestamp = adjustEndEventTimestamp(
-      adjustedEventStartTimestamp, recordEventEndTimestamp, timestampMaxValue,
-      zeTimerResolution);
+  // A timestamp-recording event holds a single GPU-written global timestamp,
+  // so there is no separate start value to detect a wrap-around against.
+  adjustedEventEndTimestamp =
+      (recordEventEndTimestamp & timestampMaxValue) * zeTimerResolution;
 
   return adjustedEventEndTimestamp;
 }
@@ -67,33 +68,30 @@ void event_profiling_data_t::reset() {
   // This ensures that the event is consider as not timestamped.
   // We can't touch the recordEventEndTimestamp
   // as it may still be overwritten by the driver.
-  // In case event is resued and recordStartTimestamp
+  // In case event is resued and initTimestampRecording
   // is called again, adjustedEventEndTimestamp will always be updated correctly
   // to the new value as we wait for the event to be signaled.
   // If the event is reused on another queue, this means that the original
   // queue must have been destroyed (and the even pool released back to the
   // context) and the timstamp is already wrriten, so there's no race-condition
   // possible.
-  adjustedEventStartTimestamp = 0;
   adjustedEventEndTimestamp = 0;
   timestampRecorded = false;
 }
 
-void event_profiling_data_t::recordStartTimestamp(ur_device_handle_t hDevice) {
+void event_profiling_data_t::initTimestampRecording(
+    ur_device_handle_t hDevice) {
   zeTimerResolution = hDevice->getTimerResolution();
   timestampMaxValue = hDevice->getTimestampMask();
-
-  uint64_t deviceStartTimestamp = 0;
-  UR_CALL_THROWS(ur::level_zero::urDeviceGetGlobalTimestamps(
-      common_cast(hDevice), &deviceStartTimestamp, nullptr));
-
-  assert(adjustedEventStartTimestamp == 0);
-  adjustedEventStartTimestamp = deviceStartTimestamp;
   timestampRecorded = true;
 }
 
-uint64_t event_profiling_data_t::getEventStartTimestmap() const {
-  return adjustedEventStartTimestamp;
+void ur_event_handle_t_::initTimestampRecording() {
+  // queue and device must be set before calling this
+  assert(hQueue);
+  assert(hDevice);
+
+  profilingData.initTimestampRecording(hDevice);
 }
 
 bool event_profiling_data_t::recordingStarted() const {
@@ -110,13 +108,13 @@ ur_event_handle_t_::ur_event_handle_t_(
     : hContext(hContext), event_pool(pool), hZeEvent(std::move(hZeEvent)),
       flags(flags), profilingData(getZeEvent()) {}
 
-void ur_event_handle_t_::setQueue(ur_queue_t_ *hQueue) {
-  this->hQueue = hQueue;
+void ur_event_handle_t_::setQueue(ur_queue_t_ *hNewQueue) {
+  this->hQueue = hNewQueue;
 
-  if (hQueue) {
-    UR_CALL_THROWS(hQueue->queueGetInfo(UR_QUEUE_INFO_DEVICE, sizeof(hDevice),
-                                        reinterpret_cast<void *>(&hDevice),
-                                        nullptr));
+  if (hNewQueue) {
+    UR_CALL_THROWS(
+        hNewQueue->queueGetInfo(UR_QUEUE_INFO_DEVICE, sizeof(hDevice),
+                                reinterpret_cast<void *>(&hDevice), nullptr));
   } else {
     hDevice = nullptr;
   }
@@ -133,8 +131,8 @@ void ur_event_handle_t_::setBatch(ur_event_generation_t batch_generation) {
   this->batchGeneration = batch_generation;
 }
 
-void ur_event_handle_t_::setCommandType(ur_command_t commandType) {
-  this->commandType = commandType;
+void ur_event_handle_t_::setCommandType(ur_command_t newCommandType) {
+  this->commandType = newCommandType;
 }
 
 // Enqueue batch execution if the event is created by the batched queue as part
@@ -143,18 +141,6 @@ void ur_event_handle_t_::onWaitListUse() {
   if (batchGeneration) {
     hQueue->onEventWaitListUse(batchGeneration.value());
   }
-}
-
-void ur_event_handle_t_::recordStartTimestamp() {
-  // queue and device must be set before calling this
-  assert(hQueue);
-  assert(hDevice);
-
-  profilingData.recordStartTimestamp(hDevice);
-}
-
-uint64_t ur_event_handle_t_::getEventStartTimestmap() const {
-  return profilingData.getEventStartTimestmap();
 }
 
 uint64_t ur_event_handle_t_::getEventEndTimestamp() {
@@ -343,22 +329,11 @@ ur_result_t urEventGetProfilingInfo(
   UrReturnHelper returnValue(propValueSize, pPropValue, pPropValueSizeRet);
 
   // For timestamped events we have the timestamps ready directly on the event
-  // handle, so we short-circuit the return.
+  // handle, so we short-circuit the return. The tag is an empty command, so
+  // all timestamps (queued, submit, start, end, complete) are the single
+  // GPU-written completion time.
   if (isTimestampedEvent) {
-    uint64_t contextStartTime = event->getEventStartTimestmap();
-    switch (propName) {
-    case UR_PROFILING_INFO_COMMAND_QUEUED:
-    case UR_PROFILING_INFO_COMMAND_SUBMIT:
-      return returnValue(contextStartTime);
-    case UR_PROFILING_INFO_COMMAND_END:
-    case UR_PROFILING_INFO_COMMAND_START:
-    case UR_PROFILING_INFO_COMMAND_COMPLETE: {
-      return returnValue(event->getEventEndTimestamp());
-    }
-    default:
-      UR_LOG(ERR, "urEventGetProfilingInfo: not supported ParamName");
-      return UR_RESULT_ERROR_INVALID_VALUE;
-    }
+    return returnValue(event->getEventEndTimestamp());
   }
 
   auto hDevice = event->getDevice();
@@ -453,12 +428,21 @@ ur_result_t urEventCreateExp(::ur_context_handle_t hContextOpque,
   auto hDevice = common_cast(hDeviceOpque);
   auto phEvent = v2_cast(phEventOpque);
 
+  const auto *syncDesc =
+      find_stype_node<ur_exp_event_sync_mode_desc_t>(pEventDesc);
+  const bool lowPower =
+      syncDesc &&
+      (syncDesc->flags & UR_EXP_EVENT_SYNC_MODE_FLAG_LOW_POWER_WAIT) &&
+      hDevice->Platform->ZeEventSyncModeSupported;
+
   const v2::event_flags_t flags =
       v2::EVENT_FLAGS_COUNTER |
       (pEventDesc->flags & UR_EXP_EVENT_FLAG_ENABLE_PROFILING
            ? v2::EVENT_FLAGS_PROFILING_ENABLED
            : 0) |
-      (pEventDesc->flags & UR_EXP_EVENT_FLAG_IPC_EXP ? v2::EVENT_FLAGS_IPC : 0);
+      (pEventDesc->flags & UR_EXP_EVENT_FLAG_IPC_EXP ? v2::EVENT_FLAGS_IPC
+                                                     : 0) |
+      (lowPower ? v2::EVENT_FLAGS_LOW_POWER : 0);
 
   UR_ASSERT(!(flags & v2::EVENT_FLAGS_IPC &&
               flags & v2::EVENT_FLAGS_PROFILING_ENABLED),
@@ -469,9 +453,12 @@ ur_result_t urEventCreateExp(::ur_context_handle_t hContextOpque,
   assert(eventPool);
 
   // IPC events must not be recycled (their native handle may outlive this
-  // process's reference), so they get a detached, self-owning event.
-  *phEvent = (flags & v2::EVENT_FLAGS_IPC) ? eventPool->allocateDetached()
-                                           : eventPool->allocate();
+  // process's reference), and unpooled events are never recycled by request,
+  // so both get a detached, self-owning event.
+  *phEvent = (flags & v2::EVENT_FLAGS_IPC) ||
+                     (pEventDesc->flags & UR_EXP_EVENT_FLAG_UNPOOLED)
+                 ? eventPool->allocateDetached()
+                 : eventPool->allocate();
   return UR_RESULT_SUCCESS;
 } catch (...) {
   return exceptionToResult(std::current_exception());

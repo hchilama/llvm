@@ -124,6 +124,9 @@ template <>
 struct stype_map<ur_kernel_launch_workgroup_property_t>
     : stype_map_impl<UR_STRUCTURE_TYPE_KERNEL_LAUNCH_WORKGROUP_PROPERTY> {};
 template <>
+struct stype_map<ur_mem_alloc_properties_t>
+    : stype_map_impl<UR_STRUCTURE_TYPE_MEM_ALLOC_PROPERTIES> {};
+template <>
 struct stype_map<ur_exp_command_buffer_desc_t>
     : stype_map_impl<UR_STRUCTURE_TYPE_EXP_COMMAND_BUFFER_DESC> {};
 template <>
@@ -170,8 +173,14 @@ template <>
 struct stype_map<ur_exp_win32_name_t>
     : stype_map_impl<UR_STRUCTURE_TYPE_EXP_WIN32_NAME> {};
 template <>
+struct stype_map<ur_exp_image_user_pitch_desc_t>
+    : stype_map_impl<UR_STRUCTURE_TYPE_EXP_IMAGE_USER_PITCH_DESC> {};
+template <>
 struct stype_map<ur_exp_async_usm_alloc_properties_t>
     : stype_map_impl<UR_STRUCTURE_TYPE_EXP_ASYNC_USM_ALLOC_PROPERTIES> {};
+template <>
+struct stype_map<ur_exp_address_range_handle_properties_t>
+    : stype_map_impl<UR_STRUCTURE_TYPE_EXP_ADDRESS_RANGE_HANDLE_PROPERTIES> {};
 template <>
 struct stype_map<ur_exp_enqueue_native_command_properties_t>
     : stype_map_impl<UR_STRUCTURE_TYPE_EXP_ENQUEUE_NATIVE_COMMAND_PROPERTIES> {
@@ -192,3 +201,9 @@ struct stype_map<ur_exp_usm_host_alloc_register_properties_t>
 template <>
 struct stype_map<ur_exp_event_desc_t>
     : stype_map_impl<UR_STRUCTURE_TYPE_EXP_EVENT_DESC> {};
+template <>
+struct stype_map<ur_exp_event_sync_mode_desc_t>
+    : stype_map_impl<UR_STRUCTURE_TYPE_EXP_EVENT_SYNC_MODE_DESC> {};
+template <>
+struct stype_map<ur_exp_queue_priority_properties_t>
+    : stype_map_impl<UR_STRUCTURE_TYPE_EXP_QUEUE_PRIORITY_PROPERTIES> {};

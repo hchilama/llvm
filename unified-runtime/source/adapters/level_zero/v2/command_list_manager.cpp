@@ -151,10 +151,10 @@ ur_result_t ur_command_list_manager::appendGenericFillUnlocked(
     const void *src = pPattern;
 
     for (uint32_t step = 0; step < numOfCopySteps; ++step) {
-      void *dst = reinterpret_cast<void *>(reinterpret_cast<uint8_t *>(pDst) +
-                                           step * patternSize);
+      void *pStepDst = reinterpret_cast<void *>(
+          reinterpret_cast<uint8_t *>(pDst) + step * patternSize);
       ZE2UR_CALL(zeCommandListAppendMemoryCopy,
-                 (zeCommandList.get(), dst, src, patternSize,
+                 (zeCommandList.get(), pStepDst, src, patternSize,
                   step == numOfCopySteps - 1 ? zeSignalEvent : nullptr,
                   waitListView.num, waitListView.handles));
       waitListView.clear();
@@ -602,7 +602,7 @@ ur_result_t ur_command_list_manager::appendTimestampRecordingExp(
 
   auto [pWaitEvents, numWaitEvents, _] = waitListView;
 
-  phEvent->recordStartTimestamp();
+  phEvent->initTimestampRecording();
 
   auto [timestampPtr, zeSignalEvent] = phEvent->getEventEndTimestampAndHandle();
 
@@ -1106,12 +1106,12 @@ ur_command_list_manager::appendEventsWait(wait_list_view &waitListView,
 }
 
 ur_result_t ur_command_list_manager::appendEventsWaitWithBarrier(
-    wait_list_view &waitList, ur_event_handle_t phEvent) {
+    wait_list_view &waitListView, ur_event_handle_t phEvent) {
   TRACK_SCOPE_LATENCY("ur_command_list_manager::appendEventsWaitWithBarrier");
 
   auto zeSignalEvent =
       getSignalEvent(phEvent, UR_COMMAND_EVENTS_WAIT_WITH_BARRIER);
-  auto [pWaitEvents, numWaitEvents, _] = waitList;
+  auto [pWaitEvents, numWaitEvents, _] = waitListView;
 
   ZE2UR_CALL(zeCommandListAppendBarrier,
              (zeCommandList.get(), zeSignalEvent, numWaitEvents, pWaitEvents));
@@ -1137,21 +1137,21 @@ ur_result_t ur_command_list_manager::appendKernelLaunchWithArgsExpOld(
     wait_list_view &waitListView, ur_event_handle_t phEvent) {
   {
     std::scoped_lock<ur_shared_mutex> guard(hKernel->Mutex);
-    ur_device_handle_t hDevice = this->hDevice.get();
+    ur_device_handle_t hRawDevice = this->hDevice.get();
     for (uint32_t argIndex = 0; argIndex < numArgs; argIndex++) {
       switch (pArgs[argIndex].type) {
       case UR_EXP_KERNEL_ARG_TYPE_LOCAL:
-        UR_CALL(hKernel->setArgValue(hDevice, pArgs[argIndex].index,
+        UR_CALL(hKernel->setArgValue(hRawDevice, pArgs[argIndex].index,
                                      pArgs[argIndex].size, nullptr, nullptr));
         break;
       case UR_EXP_KERNEL_ARG_TYPE_VALUE:
-        UR_CALL(hKernel->setArgValue(hDevice, pArgs[argIndex].index,
+        UR_CALL(hKernel->setArgValue(hRawDevice, pArgs[argIndex].index,
                                      pArgs[argIndex].size, nullptr,
                                      pArgs[argIndex].value.value));
         break;
       case UR_EXP_KERNEL_ARG_TYPE_POINTER:
-        UR_CALL(hKernel->setArgPointer(hDevice, pArgs[argIndex].index, nullptr,
-                                       pArgs[argIndex].value.pointer));
+        UR_CALL(hKernel->setArgPointer(hRawDevice, pArgs[argIndex].index,
+                                       nullptr, pArgs[argIndex].value.pointer));
         break;
       case UR_EXP_KERNEL_ARG_TYPE_MEM_OBJ:
         // TODO: import helper for converting ur flags to internal equivalent
@@ -1162,7 +1162,7 @@ ur_result_t ur_command_list_manager::appendKernelLaunchWithArgsExpOld(
         break;
       case UR_EXP_KERNEL_ARG_TYPE_SAMPLER: {
         UR_CALL(hKernel->setArgValue(
-            hDevice, argIndex, sizeof(void *), nullptr,
+            hRawDevice, argIndex, sizeof(void *), nullptr,
             &ur::level_zero::common_cast(pArgs[argIndex].value.sampler)
                  ->ZeSampler));
         break;
@@ -1341,11 +1341,14 @@ ur_result_t ur_command_list_manager::beginGraphCapture() {
   if (!checkGraphExtensionSupport(hContextInternal)) {
     return UR_RESULT_ERROR_UNSUPPORTED_FEATURE;
   }
+  if (!hContextInternal->getPlatform()
+           ->ZeGraphExt.zeCommandListBeginGraphCaptureExp) {
+    return UR_RESULT_ERROR_UNSUPPORTED_FEATURE;
+  }
 
   ZE2UR_CALL(hContextInternal->getPlatform()
                  ->ZeGraphExt.zeCommandListBeginGraphCaptureExp,
              (getZeCommandList(), nullptr));
-  graphCapture.enableCapture();
 
   return UR_RESULT_SUCCESS;
 }
@@ -1356,11 +1359,14 @@ ur_command_list_manager::beginCaptureIntoGraph(ur_exp_graph_handle_t hGraph) {
   if (!checkGraphExtensionSupport(hContextInternal)) {
     return UR_RESULT_ERROR_UNSUPPORTED_FEATURE;
   }
+  if (!hContextInternal->getPlatform()
+           ->ZeGraphExt.zeCommandListBeginCaptureIntoGraphExp) {
+    return UR_RESULT_ERROR_UNSUPPORTED_FEATURE;
+  }
 
   ZE2UR_CALL(hContextInternal->getPlatform()
                  ->ZeGraphExt.zeCommandListBeginCaptureIntoGraphExp,
              (getZeCommandList(), hGraph->getZeHandle(), nullptr));
-  graphCapture.enableCapture(hGraph);
 
   return UR_RESULT_SUCCESS;
 }
@@ -1371,24 +1377,35 @@ ur_command_list_manager::endGraphCapture(ur_exp_graph_handle_t *phGraph) {
   if (!checkGraphExtensionSupport(hContextInternal)) {
     return UR_RESULT_ERROR_UNSUPPORTED_FEATURE;
   }
+  if (!hContextInternal->getPlatform()->ZeGraphExt.hasEndGraphCapture()) {
+    return UR_RESULT_ERROR_UNSUPPORTED_FEATURE;
+  }
 
   ze_graph_handle_t zeGraph = nullptr;
-  ZE2UR_CALL(hContext.get()->getPlatform()->ZeGraphExt.endGraphCapture,
-             (getZeCommandList(), nullptr, &zeGraph));
-  auto graph = graphCapture.getGraph();
-  graphCapture.disableCapture();
-
-  if (!graph) {
-    std::scoped_lock<ur_shared_mutex> lock(hContextInternal->GraphMapMutex);
-    graph = hContextInternal->getGraphFromZeHandle(zeGraph);
-    if (!graph) {
-      graph = new ur_exp_graph_handle_t_(hContextInternal, zeGraph);
-      hContextInternal->registerGraph(zeGraph, graph);
-    }
+  ze_result_t ZeResult =
+      ZE_CALL_NOCHECK(hContext.get()->getPlatform()->ZeGraphExt.endGraphCapture,
+                      (getZeCommandList(), nullptr, &zeGraph));
+  // With unjoined forks the driver still ends the capture and hands back the
+  // (invalid) recorded graph. Wrap it so the caller can destroy it instead of
+  // leaking the native handle.
+  const bool endedWithUnjoinedForks =
+      ZeResult == ZE_RESULT_ERROR_GRAPH_UNJOINED_FORKS && zeGraph != nullptr;
+  if (ZeResult != ZE_RESULT_SUCCESS && !endedWithUnjoinedForks) {
+    return ze2urResult(ZeResult);
   }
-  *phGraph = graph;
 
-  return UR_RESULT_SUCCESS;
+  {
+    std::scoped_lock<ur_shared_mutex> lock(hContextInternal->GraphMapMutex);
+    auto hUrGraph = hContextInternal->getGraphFromZeHandle(zeGraph);
+    if (!hUrGraph) {
+      hUrGraph = new ur_exp_graph_handle_t_(hContextInternal, zeGraph);
+      hContextInternal->registerGraph(zeGraph, hUrGraph);
+    }
+
+    *phGraph = hUrGraph;
+  }
+
+  return ze2urResult(ZeResult);
 }
 
 ur_result_t
@@ -1397,6 +1414,10 @@ ur_command_list_manager::appendGraph(ur_exp_executable_graph_handle_t hGraph,
                                      ur_event_handle_t hEvent) {
   auto hContextInternal = hContext.get();
   if (!checkGraphExtensionSupport(hContextInternal)) {
+    return UR_RESULT_ERROR_UNSUPPORTED_FEATURE;
+  }
+  if (!hContextInternal->getPlatform()
+           ->ZeGraphExt.zeCommandListAppendGraphExp) {
     return UR_RESULT_ERROR_UNSUPPORTED_FEATURE;
   }
 
@@ -1416,6 +1437,9 @@ ur_result_t ur_command_list_manager::queryGraphCaptureActive(bool *pResult) {
   }
 
   auto &ZeGraphExt = hContext.get()->getPlatform()->ZeGraphExt;
+  if (!ZeGraphExt.zeCommandListIsGraphCaptureEnabledExp) {
+    return UR_RESULT_ERROR_UNSUPPORTED_FEATURE;
+  }
   ze_result_t ZeResult = ZeGraphExt.normalizeGraphQueryResult(ZE_CALL_NOCHECK(
       ZeGraphExt.zeCommandListIsGraphCaptureEnabledExp, (getZeCommandList())));
 
@@ -1432,35 +1456,24 @@ ur_result_t ur_command_list_manager::getGraph(ur_exp_graph_handle_t *phGraph) {
     return UR_RESULT_ERROR_UNSUPPORTED_FEATURE;
   }
 
-  auto hCachedGraph = graphCapture.getGraph();
-  if (hCachedGraph) {
-    *phGraph = hCachedGraph;
-    return UR_RESULT_SUCCESS;
-  }
-
-  // Fork-join and implicit capture scenarios
   ze_graph_handle_t hZeGraph = nullptr;
   ze_result_t ZeResult =
       ZE_CALL_NOCHECK(zeGetGraph, (getZeCommandList(), &hZeGraph));
-
   if (ZeResult != ZE_RESULT_SUCCESS || !hZeGraph) {
     *phGraph = nullptr;
     return UR_RESULT_ERROR_INVALID_OPERATION;
   }
 
-  ur_exp_graph_handle_t hUrGraph = nullptr;
   {
     std::scoped_lock<ur_shared_mutex> lock(hContextInternal->GraphMapMutex);
-    hUrGraph = hContextInternal->getGraphFromZeHandle(hZeGraph);
+    auto hUrGraph = hContextInternal->getGraphFromZeHandle(hZeGraph);
     if (!hUrGraph) {
       hUrGraph = new ur_exp_graph_handle_t_(hContextInternal, hZeGraph);
       hContextInternal->registerGraph(hZeGraph, hUrGraph);
-      if (graphCapture.isActive()) {
-        graphCapture.enableCapture(hUrGraph);
-      }
     }
+
+    *phGraph = hUrGraph;
   }
-  *phGraph = hUrGraph;
 
   return UR_RESULT_SUCCESS;
 }
@@ -1477,7 +1490,8 @@ ur_result_t ur_command_list_manager::appendHostTaskExp(
   }
 
   ZE2UR_CALL(hPlatform->ZeHostTaskExt.zeCommandListAppendHostFunction,
-             (getZeCommandList(), (void *)pfnHostTask, data,
+             (getZeCommandList(),
+              reinterpret_cast<ze_host_function_callback_t>(pfnHostTask), data,
               const_cast<void *>(reinterpret_cast<const void *>(pProperties)),
               getSignalEvent(phEvent, UR_COMMAND_HOST_TASK_EXP),
               waitListView.num, waitListView.handles));

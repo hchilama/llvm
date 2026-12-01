@@ -28,7 +28,9 @@ class Builder;
 /// call or to the corresponding parallel_for_work_group call.
 ///
 /// \ingroup sycl_api
-template <int Dimensions> class h_item {
+
+template <int Dimensions>
+class __SYCL2020_DEPRECATED("Deprecated in SYCL 2020") h_item {
 public:
   static constexpr int dimensions = Dimensions;
 
@@ -36,7 +38,13 @@ public:
 
   h_item(const h_item &hi) = default;
 
+  h_item(h_item &&hi) noexcept = default;
+
   h_item &operator=(const h_item &hi) = default;
+
+  h_item &operator=(h_item &&hi) noexcept = default;
+
+  ~h_item() = default;
 
   /* -- public interface members -- */
   item<Dimensions, false> get_global() const { return globalItem; }
@@ -105,12 +113,15 @@ public:
     return get_physical_local().get_id(Dimension);
   }
 
-  bool operator==(const h_item &rhs) const {
-    return (rhs.localItem == localItem) && (rhs.globalItem == globalItem) &&
-           (rhs.logicalLocalItem == logicalLocalItem);
+  friend bool operator==(const h_item &lhs, const h_item &rhs) {
+    return (rhs.localItem == lhs.localItem) &&
+           (rhs.globalItem == lhs.globalItem) &&
+           (rhs.logicalLocalItem == lhs.logicalLocalItem);
   }
 
-  bool operator!=(const h_item &rhs) const { return !((*this) == rhs); }
+  friend bool operator!=(const h_item &lhs, const h_item &rhs) {
+    return !(lhs == rhs);
+  }
 
 protected:
   friend class detail::Builder;

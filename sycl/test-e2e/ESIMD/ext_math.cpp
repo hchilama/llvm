@@ -10,6 +10,7 @@
 // RUN: %{run} %t.out
 
 // UNSUPPORTED: arch-intel_gpu_pvc
+// UNSUPPORTED-INTENDED: There is a separate version of this test for PVC.
 
 // This test checks extended math operations. Combinations of
 // - argument type - half, float
@@ -346,10 +347,10 @@ bool test(queue &Q, const std::string &Name, InitF Init = InitNarrow<T>{},
     sycl::range<1> LocalRange{1};
 
     auto E = Q.submit([&](handler &CGH) {
-      auto PA = BufA.template get_access<access::mode::read>(CGH);
-      auto PC = BufC.template get_access<access::mode::write>(CGH);
+      auto PA = BufA.template get_access<access_mode::read>(CGH);
+      auto PC = BufC.template get_access<access_mode::write>(CGH);
       if constexpr (IsBinOp) {
-        auto PB = BufB.template get_access<access::mode::read>(CGH);
+        auto PB = BufB.template get_access<access_mode::read>(CGH);
         BinaryDeviceFunc<T, N, Op, Kernel, decltype(PA), decltype(PC)> F(PA, PB,
                                                                          PC);
         CGH.parallel_for(nd_range<1>{GlobalRange, LocalRange}, F);
@@ -428,8 +429,9 @@ template <class T, int N> bool testESIMD(queue &Q) {
   Pass &= test<T, N, MathOp::sqrt, ESIMDf>(Q, "sqrt", InitWide<T>{});
   Pass &= test<T, N, MathOp::inv, ESIMDf>(Q, "inv");
   Pass &= test<T, N, MathOp::rsqrt, ESIMDf>(Q, "rsqrt");
-  Pass &= test<T, N, MathOp::sin, ESIMDf>(Q, "sin", InitTrig<T>{});
-  Pass &= test<T, N, MathOp::cos, ESIMDf>(Q, "cos", InitTrig<T>{});
+  // H/w sin/cos absolute error is up to 0.0008, see the InitTrig comment.
+  Pass &= test<T, N, MathOp::sin, ESIMDf>(Q, "sin", InitTrig<T>{}, 0.0008f);
+  Pass &= test<T, N, MathOp::cos, ESIMDf>(Q, "cos", InitTrig<T>{}, 0.0008f);
   Pass &= test<T, N, MathOp::exp, ESIMDf>(Q, "exp", InitInRange0_5<T>{});
   Pass &= test<T, N, MathOp::log, ESIMDf>(Q, "log", InitWide<T>{});
   Pass &= test<T, N, MathOp::exp2, ESIMDf>(Q, "exp2", InitInRange0_5<T>{});

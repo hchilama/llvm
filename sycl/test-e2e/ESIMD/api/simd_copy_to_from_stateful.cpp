@@ -5,7 +5,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// UNSUPPORTED: arch-intel_gpu_pvc
+// UNSUPPORTED: arch-intel_gpu_pvc || arch-intel_gpu_cri || arch-intel_gpu_nvl_p
+// UNSUPPORTED-INTENDED: There is a separate version of this test for PVC,
+// and stateful buffer access is not supported on CRI/NVL-P.
 // Use -O2 to avoid huge stack usage under -O0.
 // RUN: %{build} -O2 -fno-sycl-esimd-force-stateless-mem -o %t.out
 // RUN: %{run} %t.out
@@ -89,8 +91,8 @@ bool testAcc(queue &Q, T *Src, T *Dst, unsigned Off, Flags) {
     buffer<T, 1> DstB(Dst, range<1>(Off + N));
 
     Q.submit([&](handler &CGH) {
-       auto SrcA = SrcB.template get_access<access::mode::read>(CGH);
-       auto DstA = DstB.template get_access<access::mode::write>(CGH);
+       auto SrcA = SrcB.template get_access<access_mode::read>(CGH);
+       auto DstA = DstB.template get_access<access_mode::write>(CGH);
 
        CGH.parallel_for(sycl::range<1>{1}, [=](id<1>) SYCL_ESIMD_KERNEL {
          simd<T, N> Vals;

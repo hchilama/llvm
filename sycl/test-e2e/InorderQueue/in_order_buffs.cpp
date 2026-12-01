@@ -22,6 +22,7 @@ const int dataSize = 32;
 int main() {
   int dataA[dataSize] = {0};
   int dataB[dataSize] = {0};
+  int Error = 0;
 
   {
     queue Queue{property::queue::in_order()};
@@ -32,7 +33,7 @@ int main() {
     buffer<int, 1> bufA(dataA, range<1>(dataSize));
     buffer<int, 1> bufB(dataB, range<1>(dataSize));
     Queue.submit([&](handler &cgh) {
-      auto writeBuffer = bufA.get_access<access::mode::write>(cgh);
+      auto writeBuffer = bufA.get_access<access_mode::write>(cgh);
 
       // Create a range.
       auto myRange = range<1>(dataSize);
@@ -44,8 +45,8 @@ int main() {
     });
 
     Queue.submit([&](handler &cgh) {
-      auto writeBuffer = bufB.get_access<access::mode::write>(cgh);
-      auto readBuffer = bufA.get_access<access::mode::read>(cgh);
+      auto writeBuffer = bufB.get_access<access_mode::write>(cgh);
+      auto readBuffer = bufA.get_access<access_mode::read>(cgh);
 
       // Create a range.
       auto myRange = range<1>(dataSize);
@@ -61,8 +62,9 @@ int main() {
       if (readBufferB[i] != i) {
         std::cout << "Result mismatches " << readBufferB[i] << " vs expected "
                   << i << " for index " << i << std::endl;
+        Error = 1;
       }
     }
   }
-  return 0;
+  return Error;
 }

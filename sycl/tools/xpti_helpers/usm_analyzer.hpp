@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 struct TracepointInfo {
   std::string Source;
@@ -36,8 +37,9 @@ private:
   USMAnalyzer(){};
   // TO DO: mem allocations could be effectively validated with
   // piextUSMGetMemAllocInfo - could be more robust
-  static void CheckPointerValidness(std::string ParameterDesc, const void *Ptr,
-                                    size_t size, std::string FunctionName) {
+  static void CheckPointerValidness(const std::string &ParameterDesc,
+                                    const void *Ptr, size_t size,
+                                    const std::string &FunctionName) {
     void *PtrToValidate = (const_cast<void *>(Ptr));
 
     bool PointerFound = false;
@@ -100,9 +102,10 @@ private:
     }
   }
 
-  static void CheckPointerValidness(std::string ParameterDesc, const void *Ptr,
-                                    size_t pitch, size_t width, size_t length,
-                                    std::string FunctionName) {
+  static void CheckPointerValidness(const std::string &ParameterDesc,
+                                    const void *Ptr, size_t pitch, size_t width,
+                                    size_t length,
+                                    const std::string &FunctionName) {
     void *PtrToValidate = *(void **)(const_cast<void *>(Ptr));
     bool PointerFound = false;
     auto &GS = USMAnalyzer::getInstance();
@@ -286,7 +289,7 @@ public:
     Info.Location = GS.LastTracepoint;
     Info.Length = *Params->psize;
     Info.Kind = AllocKind::host;
-    GS.ActivePointers[**Params->pppMem] = Info;
+    GS.ActivePointers[**Params->pppMem] = std::move(Info);
   }
 
   static void handleUSMDeviceAlloc(const ur_usm_device_alloc_params_t *Params) {
@@ -296,7 +299,7 @@ public:
     Info.Location = GS.LastTracepoint;
     Info.Length = *Params->psize;
     Info.Kind = AllocKind::device;
-    GS.ActivePointers[**Params->pppMem] = Info;
+    GS.ActivePointers[**Params->pppMem] = std::move(Info);
   }
 
   static void handleUSMSharedAlloc(const ur_usm_shared_alloc_params_t *Params) {
@@ -305,7 +308,7 @@ public:
     Info.Location = GS.LastTracepoint;
     Info.Length = *Params->psize;
     Info.Kind = AllocKind::shared;
-    GS.ActivePointers[**Params->pppMem] = Info;
+    GS.ActivePointers[**Params->pppMem] = std::move(Info);
   }
 
   static void handleUSMFree(const ur_usm_free_params_t *Params) {

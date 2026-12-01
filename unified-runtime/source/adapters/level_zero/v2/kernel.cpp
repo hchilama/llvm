@@ -91,7 +91,7 @@ ur_kernel_handle_t_::ur_kernel_handle_t_(
     ur_context_handle_t context,
     const ur_kernel_native_properties_t *pProperties)
     : hProgram(hProgram),
-      deviceKernels(context ? context->getPlatform()->getNumDevices() : 0) {
+      deviceKernels(context->getPlatform()->getNumDevices()) {
   ur::level_zero::urProgramRetain(common_cast(hProgram));
 
   auto ownZeHandle = pProperties ? pProperties->isNativeHandleOwned : false;
@@ -596,7 +596,8 @@ ur_result_t urKernelGetInfo(::ur_kernel_handle_t hKernelOpque,
   case UR_KERNEL_INFO_NUM_ARGS:
     return ReturnValue(uint32_t{hKernel->getCommonProperties().numKernelArgs});
   case UR_KERNEL_INFO_SPILL_MEM_SIZE: {
-    std::shared_lock<ur_shared_mutex> Guard(hKernel->getProgramHandle()->Mutex);
+    std::shared_lock<ur_shared_mutex> programGuard(
+        hKernel->getProgramHandle()->Mutex);
     auto devices = hKernel->getProgramHandle()->AssociatedDevices;
     std::vector<uint32_t> spills(devices.size());
     for (size_t i = 0; i < spills.size(); ++i) {
@@ -666,7 +667,6 @@ ur_result_t urKernelSuggestMaxCooperativeGroupCount(
     size_t dynamicSharedMemorySize, uint32_t *pGroupCountRet) {
   auto hKernel = v2_cast(hKernelOpque);
   auto hDevice = common_cast(hDeviceOpque);
-  (void)dynamicSharedMemorySize;
 
   uint32_t wg[3];
   wg[0] = ur_cast<uint32_t>(pLocalWorkSize[0]);
@@ -678,7 +678,12 @@ ur_result_t urKernelSuggestMaxCooperativeGroupCount(
   uint32_t totalGroupCount = 0;
   ZE2UR_CALL(zeKernelSuggestMaxCooperativeGroupCount,
              (hKernel->getZeHandle(hDevice), &totalGroupCount));
-  *pGroupCountRet = totalGroupCount;
+  *pGroupCountRet = getMaxCooperativeGroupCountWithDynamicSharedMemory(
+      totalGroupCount,
+      hDevice->ZeDeviceProperties->numSubslicesPerSlice *
+          hDevice->ZeDeviceProperties->numSlices,
+      hDevice->ZeDeviceComputeProperties->maxSharedLocalMemory,
+      hKernel->getProperties(hDevice).localMemSize, dynamicSharedMemorySize);
   return UR_RESULT_SUCCESS;
 }
 

@@ -871,10 +871,7 @@ std::vector<sycl::detail::EventImplPtr> graph_impl::getExitNodesEvents(
   return Events;
 }
 
-void graph_impl::beginRecordingImpl(sycl::detail::queue_impl &Queue,
-                                    bool AcquireQueueLock) {
-  graph_impl::WriteLock Lock(MMutex);
-
+void graph_impl::beginRecordingBothLocksHeld(sycl::detail::queue_impl &Queue) {
   // Native recording limitation: single queue at a time
   if (MNativeGraphHandle && !MRecordingQueues.empty()) {
     throw sycl::exception(make_error_code(errc::feature_not_supported),
@@ -904,22 +901,22 @@ void graph_impl::beginRecordingImpl(sycl::detail::queue_impl &Queue,
           BeginResult.Result, "Failed to begin native UR graph capture");
     } else {
       // Non-native recording path
-      if (AcquireQueueLock) {
-        Queue.setCommandGraph(shared_from_this());
-      } else {
-        Queue.setCommandGraphUnlocked(shared_from_this());
-      }
+      Queue.setCommandGraphUnlocked(shared_from_this());
       addQueue(Queue);
     }
   }
 }
 
-void graph_impl::beginRecordingUnlockedQueue(sycl::detail::queue_impl &Queue) {
-  beginRecordingImpl(Queue, /*AcquireQueueLock=*/false);
+void graph_impl::beginRecordingQueueLockHeld(sycl::detail::queue_impl &Queue) {
+  // The caller should be inside the queue's submission path and already holding
+  // the queue's mutex
+  WriteLock Lock(MMutex);
+  beginRecordingBothLocksHeld(Queue);
 }
 
 void graph_impl::beginRecording(sycl::detail::queue_impl &Queue) {
-  beginRecordingImpl(Queue, /*AcquireQueueLock=*/true);
+  // Ask the queue to grab both its lock and our lock before we begin
+  Queue.beginRecordingGraph(*this);
 }
 
 // Check if nodes do not require enqueueing and if so loop back through
@@ -964,7 +961,7 @@ exec_graph_impl::enqueueNodeDirect(const sycl::context &Ctx,
 
 #ifdef XPTI_ENABLE_INSTRUMENTATION
   const bool xptiEnabled = xptiTraceEnabled();
-  xpti_td *CmdTraceEvent = nullptr;
+  sycl::detail::XPTIEventPtr CmdTraceEvent;
   uint64_t InstanceID = 0;
   uint8_t StreamID = 0;
   if (xptiEnabled) {
@@ -979,8 +976,9 @@ exec_graph_impl::enqueueNodeDirect(const sycl::context &Ctx,
         CGExec->MDeviceKernelInfo, nullptr, CGExec->MNDRDesc,
         CGExec->MKernelBundle.get(), CGExec->MArgs);
     if (CmdTraceEvent)
-      sycl::detail::emitInstrumentationGeneral(
-          StreamID, InstanceID, CmdTraceEvent, xpti::trace_task_begin, nullptr);
+      sycl::detail::emitInstrumentationGeneral(StreamID, InstanceID,
+                                               CmdTraceEvent.get(),
+                                               xpti::trace_task_begin, nullptr);
   }
 #endif
 
@@ -1001,8 +999,9 @@ exec_graph_impl::enqueueNodeDirect(const sycl::context &Ctx,
 
 #ifdef XPTI_ENABLE_INSTRUMENTATION
   if (xptiEnabled && CmdTraceEvent)
-    sycl::detail::emitInstrumentationGeneral(
-        StreamID, InstanceID, CmdTraceEvent, xpti::trace_task_end, nullptr);
+    sycl::detail::emitInstrumentationGeneral(StreamID, InstanceID,
+                                             CmdTraceEvent.get(),
+                                             xpti::trace_task_end, nullptr);
 #endif
 
   // Linear (in-order) graphs do not return a sync point as the dependencies of
@@ -1798,6 +1797,15 @@ void exec_graph_impl::update(nodes_range Nodes) {
   std::vector<sycl::detail::AccessorImplHost *> UpdateRequirements;
   bool NeedScheduledUpdate = needsScheduledUpdate(Nodes, UpdateRequirements);
   if (NeedScheduledUpdate) {
+    if (MContainsHostTask) {
+      // Wait synchronously for prior submits of this exec graph to
+      // GPU-complete before creating the update command. Otherwise a
+      // deferred submit can issue after this update mutates the command
+      // list, running with the wrong state.
+      for (const auto &Event : MSchedulerDependencies) {
+        Event->wait();
+      }
+    }
     cleanupExecutionEvents(MSchedulerDependencies);
 
     // Track the event for the update command since execution may be blocked by
@@ -2288,18 +2296,22 @@ void modifiable_command_graph::end_recording(queue &RecordingQueue) {
   bool IsRecordingToThisGraph = false;
 
   if (isNativeRecordingEnabledForGraph(*impl)) {
-    // For native recording, check if queue is in our recording queue list
-    graph_impl::WriteLock Lock(impl->MMutex);
-    IsRecordingToThisGraph = impl->isQueueRecording(QueueImpl);
+    // The graph lock must be released before ending capture on the queue to
+    // avoid a lock inversion with a concurrent submission. Removal is
+    // unconditional because ending capture always stops graph capture on the
+    // queue, even when it returns an error code.
+    {
+      graph_impl::WriteLock Lock(impl->MMutex);
+      IsRecordingToThisGraph = impl->isQueueRecording(QueueImpl);
+      if (IsRecordingToThisGraph) {
+        impl->removeQueue(QueueImpl);
+      }
+    }
 
     if (IsRecordingToThisGraph) {
-      // End native UR graph capture
       assert(impl->getNativeGraphHandle() &&
              "Native graph handle must be valid when ending native recording");
       auto EndResult = QueueImpl.endNativeRecording();
-      if (!EndResult.RecordingActive) {
-        impl->removeQueue(QueueImpl);
-      }
       impl->getContextImpl().getAdapter().checkUrResult(
           EndResult.Result, "Error when ending native graph capture");
       assert(EndResult.CapturedGraph == impl->getNativeGraphHandle() &&
@@ -2333,7 +2345,7 @@ void modifiable_command_graph::print_graph(sycl::detail::string_view pathstr,
   std::string path{std::string_view(pathstr)};
   graph_impl::ReadLock Lock(impl->MMutex);
   if (path.substr(path.find_last_of(".") + 1) == "dot") {
-    impl->printGraphAsDot(std::move(path), verbose);
+    impl->printGraphAsDot(path, verbose);
   } else {
     throw sycl::exception(
         sycl::make_error_code(errc::invalid),

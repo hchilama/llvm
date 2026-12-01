@@ -12,7 +12,10 @@
 #include <fstream>
 #include <mutex> // std::mutex, std::unique_lock
 #include <numeric>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #if GRAPH_TESTS_VERBOSE_PRINT
 #include <chrono>
@@ -100,15 +103,15 @@ event run_kernels(queue Q, const size_t Size, buffer<T> BufferA,
                   buffer<T> BufferB, buffer<T> BufferC) {
   // Read & write Buffer A.
   Q.submit([&](handler &CGH) {
-    auto DataA = BufferA.template get_access<access::mode::read_write>(CGH);
+    auto DataA = BufferA.template get_access<access_mode::read_write>(CGH);
     CGH.parallel_for(range<1>(Size), [=](item<1> Id) { DataA[Id]++; });
   });
 
   // Reads Buffer A.
   // Read & Write Buffer B.
   Q.submit([&](handler &CGH) {
-    auto DataA = BufferA.template get_access<access::mode::read>(CGH);
-    auto DataB = BufferB.template get_access<access::mode::read_write>(CGH);
+    auto DataA = BufferA.template get_access<access_mode::read>(CGH);
+    auto DataB = BufferB.template get_access<access_mode::read_write>(CGH);
     CGH.parallel_for(range<1>(Size),
                      [=](item<1> Id) { DataB[Id] += DataA[Id]; });
   });
@@ -116,16 +119,16 @@ event run_kernels(queue Q, const size_t Size, buffer<T> BufferA,
   // Reads Buffer A.
   // Read & writes Buffer C
   Q.submit([&](handler &CGH) {
-    auto DataA = BufferA.template get_access<access::mode::read>(CGH);
-    auto DataC = BufferC.template get_access<access::mode::read_write>(CGH);
+    auto DataA = BufferA.template get_access<access_mode::read>(CGH);
+    auto DataC = BufferC.template get_access<access_mode::read_write>(CGH);
     CGH.parallel_for(range<1>(Size),
                      [=](item<1> Id) { DataC[Id] -= DataA[Id]; });
   });
 
   // Read & write Buffers B and C.
   auto ExitEvent = Q.submit([&](handler &CGH) {
-    auto DataB = BufferB.template get_access<access::mode::read_write>(CGH);
-    auto DataC = BufferC.template get_access<access::mode::read_write>(CGH);
+    auto DataB = BufferB.template get_access<access_mode::read_write>(CGH);
+    auto DataC = BufferC.template get_access<access_mode::read_write>(CGH);
     CGH.parallel_for(range<1>(Size), [=](item<1> Id) {
       DataB[Id]--;
       DataC[Id]--;
@@ -151,15 +154,15 @@ add_kernels(exp_ext::command_graph<exp_ext::graph_state::modifiable> Graph,
             buffer<T> BufferC) {
   // Read & write Buffer A
   Graph.add([&](handler &CGH) {
-    auto DataA = BufferA.template get_access<access::mode::read_write>(CGH);
+    auto DataA = BufferA.template get_access<access_mode::read_write>(CGH);
     CGH.parallel_for(range<1>(Size), [=](item<1> Id) { DataA[Id]++; });
   });
 
   // Reads Buffer A
   // Read & Write Buffer B
   Graph.add([&](handler &CGH) {
-    auto DataA = BufferA.template get_access<access::mode::read>(CGH);
-    auto DataB = BufferB.template get_access<access::mode::read_write>(CGH);
+    auto DataA = BufferA.template get_access<access_mode::read>(CGH);
+    auto DataB = BufferB.template get_access<access_mode::read_write>(CGH);
     CGH.parallel_for(range<1>(Size),
                      [=](item<1> Id) { DataB[Id] += DataA[Id]; });
   });
@@ -167,16 +170,16 @@ add_kernels(exp_ext::command_graph<exp_ext::graph_state::modifiable> Graph,
   // Reads Buffer A
   // Read & writes Buffer C
   Graph.add([&](handler &CGH) {
-    auto DataA = BufferA.template get_access<access::mode::read>(CGH);
-    auto DataC = BufferC.template get_access<access::mode::read_write>(CGH);
+    auto DataA = BufferA.template get_access<access_mode::read>(CGH);
+    auto DataC = BufferC.template get_access<access_mode::read_write>(CGH);
     CGH.parallel_for(range<1>(Size),
                      [=](item<1> Id) { DataC[Id] -= DataA[Id]; });
   });
 
   // Read & write Buffers B and C
   auto ExitNode = Graph.add([&](handler &CGH) {
-    auto DataB = BufferB.template get_access<access::mode::read_write>(CGH);
-    auto DataC = BufferC.template get_access<access::mode::read_write>(CGH);
+    auto DataB = BufferB.template get_access<access_mode::read_write>(CGH);
+    auto DataC = BufferC.template get_access<access_mode::read_write>(CGH);
     CGH.parallel_for(range<1>(Size), [=](item<1> Id) {
       DataB[Id]--;
       DataC[Id]--;
@@ -450,6 +453,43 @@ private:
   std::condition_variable cv;
   std::size_t threadNum;
 };
+
+/// Creates a graph for the context and device of Q, with native recording
+/// enabled if GRAPH_E2E_NATIVE_RECORDING is defined before this header is
+/// included.
+inline exp_ext::command_graph<> makeTestGraph(const queue &Q) {
+#ifdef GRAPH_E2E_NATIVE_RECORDING
+  return exp_ext::command_graph<>{
+      Q.get_context(),
+      Q.get_device(),
+      {exp_ext::property::graph::enable_native_recording{}}};
+#else
+  return exp_ext::command_graph<>{Q.get_context(), Q.get_device()};
+#endif
+}
+
+/// Events a submission to Q needs to run after Prev. In-order queues order
+/// submissions implicitly, so none are returned and tests exercise that
+/// implicit ordering rather than masking it with explicit dependencies.
+inline std::vector<event> orderAfter(const queue &Q, const event &Prev) {
+  if (Q.is_in_order())
+    return {};
+  return {Prev};
+}
+
+/// Queue properties selected by the test's first argument, "in_order" or
+/// "out_of_order", so each ordering gets its own RUN line. Asserts on anything
+/// else so a typo can't silently test the wrong ordering.
+inline property_list queuePropsFromArgs(int argc, char **argv) {
+  const std::string_view Ordering = argc > 1 ? argv[1] : "";
+  if (Ordering == "in_order")
+    return {property::queue::in_order{}};
+  if (Ordering != "out_of_order") {
+    std::cerr << "usage: " << argv[0] << " in_order|out_of_order" << std::endl;
+    assert(false && "Unknown queue ordering");
+  }
+  return {};
+}
 
 // Verify recording states of one or more queues
 template <size_t N> class QueueStateVerifier {

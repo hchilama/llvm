@@ -67,9 +67,8 @@ struct universal_id_t {
 
   /// @brief Unique 64-bit identifier that maps to the 128-bit key in p1,p2.
   ///
-  /// This variable represents a 64-bit hash value used as a unique identifier
-  /// within the tracing framework. The hash is a 64-bit mapping of the 128-bit
-  /// represented by the attributes p1 and p2 and will be used by legacy API.
+  /// An opaque 64-bit identifier for the registered tracepoint instance, used
+  /// by legacy APIs.
   /// This field is optional and only populated when using legacy API.
   ///
   uid64_t uid64 = 0;
@@ -140,21 +139,27 @@ inline bool is_valid_uid(const xpti::uid128_t &UID) {
 struct hash_t {
   /// @brief Calculates the number of bits required to represent a given value.
   ///
-  /// This function uses the logarithm base 2 (log2) of the input value to
-  /// calculate the number of bits required to represent it. It then adds 1 to
-  /// the result to account for the fact that log2 of a value is one less than
-  /// the number of bits required to represent it.
+  /// This function computes the bit count using integer arithmetic. For zero,
+  /// it returns 1 to ensure zero fields keep their place in the hash. For
+  /// non-zero values, it counts the number of shifts needed to reduce the
+  /// value to zero, i.e. the position of the highest set bit plus 1.
   ///
   /// @param value A 64-bit integer for which the bit count is to be calculated.
   /// @return The number of bits required to represent the input value.
   unsigned bit_count(uint64_t value) {
-    // FIXME: using std::log2 is imprecise. There is no guarantee that the
-    // implementation has actual integer overload for log2 and it is allowed to
-    // do a static_cast<double>(value) to compute the result. Not every integer
-    // is represetntable as floating-point, meaning that byte representation of
-    // value as double may not be the same as for integer, resulting in
-    // different result.
-    return static_cast<unsigned>(std::log2(value)) + 1;
+    // Computed with integer arithmetic: std::log2 is imprecise for large
+    // integers, which are not all representable as floating-point, and
+    // std::log2(0) is -inf, which is not representable as unsigned.
+    // Zero still takes one bit, so that a zero field keeps its place in the
+    // hash instead of letting the neighbouring fields shift into it.
+    if (value == 0)
+      return 1;
+    unsigned count = 0;
+    while (value) {
+      ++count;
+      value >>= 1;
+    }
+    return count;
   }
 
   /// @brief Compacts the file ID, function ID, line number, and column number
@@ -964,9 +969,8 @@ enum class trace_event_flag_t {
 ///
 struct trace_event_data_t {
   /// @var trace_event_data_t::unique_id
-  /// Unique identifier for the trace event. This is used to distinguish between
-  /// different events in the tracing system and contains the legacy 64-bit
-  /// universal ID
+  /// Opaque identifier for the registered tracepoint instance. Contains the
+  /// legacy 64-bit universal ID.
   uint64_t unique_id = 0;
 
   /// @var trace_event_data_t::data_id

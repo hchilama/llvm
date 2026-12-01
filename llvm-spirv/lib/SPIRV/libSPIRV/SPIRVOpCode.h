@@ -123,8 +123,10 @@ inline bool isCvtOpCode(Op OpCode) {
 }
 
 inline bool isIntelCvtOpCode(Op OpCode) {
-  return OpCode == internal::OpClampConvertFToSINTEL ||
+  return OpCode == internal::OpClampConvertFToFINTEL ||
+         OpCode == internal::OpClampConvertFToSINTEL ||
          OpCode == internal::OpStochasticRoundFToFINTEL ||
+         OpCode == internal::OpClampStochasticRoundFToFINTEL ||
          OpCode == internal::OpClampStochasticRoundFToSINTEL;
 }
 
@@ -271,7 +273,7 @@ inline bool isConstantOpCode(Op OpCode) {
 
 inline bool isModuleScopeAllowedOpCode(Op OpCode) {
   return OpCode == OpVariable || OpCode == OpExtInst ||
-         isConstantOpCode(OpCode);
+         OpCode == OpExtInstWithForwardRefsKHR || isConstantOpCode(OpCode);
 }
 
 inline bool isIntelSubgroupOpCode(Op OpCode) {
